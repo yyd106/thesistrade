@@ -187,7 +187,7 @@ def preview_buy(store,config,plan,q,at):
     from .cloud_runtime import execution_allowed
     from .portfolio_risk import evaluate_inside, valuation_ready
     from .withdrawals import pending
-    from .finance import withdrawal_tier
+    from .finance import account_withdrawal_tier
     try:
         execution_allowed(store,config,at,'BUY')
         a=_account_without_initialize(store,at)
@@ -197,7 +197,7 @@ def preview_buy(store,config,plan,q,at):
         # Forecast refresh_inside's threshold transition without writing its cycle.
         cycle=store.db.execute('SELECT * FROM withdrawal_cycles WHERE account_id=? AND stage=?',
                                ('DEMO_PAPER',a['current_stage'])).fetchone()
-        threshold,_=withdrawal_tier(a['current_stage'])
+        threshold,_=account_withdrawal_tier(store, a['current_stage'])
         if a['equity_cents']>threshold and valuation_ready(store,a,at):
             if not cycle or (cycle['status']=='CANCELLED' and json.loads(cycle['payload_json']).get('rearm_below')):
                 raise ValueError('WITHDRAWAL_PENDING')

@@ -245,10 +245,19 @@ def persist_snapshot(store,packet):
 def sizing(store,config,symbol,stamp):
     """Account scale at research time. Only used to flag a minimum lot that can never fit the per-stock cap."""
     from .paper import lot_rules
-    row=store.db.execute('SELECT equity_cents FROM equity_marks WHERE complete=1 AND at<=? ORDER BY at DESC,rowid DESC LIMIT 1',(stamp,)).fetchone()
-    if not row:row=store.db.execute("SELECT initial_cents FROM paper_accounts WHERE id='DEMO_PAPER'").fetchone()
+    from .reporting import contributed_between
+    mark = store.db.execute('SELECT equity_cents,at,payload_json FROM equity_marks WHERE complete=1 AND at<=? '
+                            'ORDER BY at DESC,rowid DESC LIMIT 1', (stamp,)).fetchone()
+    principal_row = store.db.execute(
+        "SELECT initial_cents - (SELECT coalesce(sum(amount_cents),0) FROM paper_flows WHERE account_id=a.id "
+        "AND kind='SIMULATED_CONTRIBUTION' AND created_at>?) FROM paper_accounts a WHERE id='DEMO_PAPER'", (stamp,)
+    ).fetchone()
+    equity = principal = principal_row[0] if principal_row else None
+    if mark:
+        previous_principal = json.loads(mark['payload_json']).get('initial_cents')
+        equity = mark['equity_cents'] + contributed_between(store, mark['at'], stamp, previous_principal, principal)
     rules=lot_rules(symbol)
-    return {'equity_cents':row[0] if row else None,'max_stock_pct':config['paper_max_stock_pct'],
+    return {'equity_cents':equity,'max_stock_pct':config['paper_max_stock_pct'],
             'board':rules['board'] if rules else None,'min_buy_qty':rules['min_buy'] if rules else None}
 
 

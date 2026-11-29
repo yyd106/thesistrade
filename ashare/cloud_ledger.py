@@ -120,6 +120,16 @@ def _close(store,tables,mutable,support):
                     bucket(ref).append(projection(ref,row));ids(ref).add(key);changed=True
 
 
+def include_capital_flows(store, tables, accounts):
+    """A funded account and its principal receipts must be usable on the same page."""
+    from .finance import NEW_CAPITAL_CENTS
+    if not any(a['id'] == 'DEMO_PAPER' and a['initial_cents'] == NEW_CAPITAL_CENTS for a in accounts):
+        return
+    exported = {flow['id'] for flow in tables['paper_flows']}
+    flows = rows(store, 'paper_flows', "WHERE account_id='DEMO_PAPER' AND kind IN ('SIMULATED_INITIAL','SIMULATED_CONTRIBUTION')")
+    tables['paper_flows'].extend(flow for flow in flows if flow['id'] not in exported)
+
+
 def export_ledger_v2(store,body,at,limit=1500,config=None):
     """Incremental replica feed: appended rows by rowid cursor, mutable rows by change-log cursor,
     plus only the referenced rows needed for foreign keys. Size no longer grows with history."""
@@ -150,6 +160,7 @@ def export_ledger_v2(store,body,at,limit=1500,config=None):
     # Cloud-created protective plans are the only research records a replica cannot already hold.
     support['plans']=[projection('plans',r) for r in rows(store,'plans',"WHERE json_extract(payload_json,'$.kind')='RISK_EXIT_ONLY' AND activated_at>=?",(body.get('support_since') or '0000',))]
     _close(store,tables,mutable,support)
+    include_capital_flows(store, tables, mutable['paper_accounts'])
     for q,f in (('quotes','paper_fills'),('dynamic_quotes','dynamic_fills'),('global_quotes','global_fills')):
         # Latest quotes let the replica value holdings immediately.
         existing={r['id'] for r in tables[q]}
@@ -200,7 +211,9 @@ def export_ledger(store,cursors,at,limit=1500,body=None,config=None):
         # Latest quotes let the local portfolio value holdings immediately.
         result[q]+=[projection(q,r) for r in rows(store,q,'WHERE rowid IN (SELECT max(rowid) FROM '+q+' GROUP BY symbol)') if r['id'] not in existing]
     from .research_only import locks
-    return {'protocol':1,'at':at,'ledger_version':version(store),'tables':result,'mutable':{t:rows(store,t) for t in MUTABLE},'support':refs,'cursors':updated,'more':more,'features':list(FEATURES),'research_only':sorted(locks(store))}
+    mutable = {t: rows(store,t) for t in MUTABLE}
+    include_capital_flows(store, result, mutable['paper_accounts'])
+    return {'protocol':1,'at':at,'ledger_version':version(store),'tables':result,'mutable':mutable,'support':refs,'cursors':updated,'more':more,'features':list(FEATURES),'research_only':sorted(locks(store))}
 
 
 def import_ledger_v2(store,config,packet):

@@ -31,6 +31,16 @@ def pct(value, base):
     return round(value * 100 / base, 2) if base else None
 
 
+def contributed_between(store, start_at, end_at, start_principal, end_principal):
+    """Use frozen principal where available, including same-second cash flows."""
+    if type(start_principal) is int and type(end_principal) is int:
+        return end_principal - start_principal
+    return store.db.execute(
+        "SELECT coalesce(sum(amount_cents),0) FROM paper_flows WHERE account_id='DEMO_PAPER' "
+        "AND kind='SIMULATED_CONTRIBUTION' AND created_at>? AND created_at<=?", (start_at, end_at)
+    ).fetchone()[0]
+
+
 def portfolio(store, config, a, at):
     names = {w['symbol']: w['name'] for w in config['watchlist']}
     holdings = []

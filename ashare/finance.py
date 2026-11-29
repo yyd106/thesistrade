@@ -1,7 +1,14 @@
 """只实现独立模拟账本和确定性资金规则，不连接券商。金额全部为整数分。"""
 from __future__ import annotations
 from decimal import Decimal, ROUND_HALF_UP
-from .storage import now, digest
+from fractions import Fraction
+from .storage import now, digest, normalize_time
+
+
+CAPITAL_REFERENCE_PREFIX = 'DEMO_PAPER:capital:100000to500000:v1:'
+ORIGINAL_CAPITAL_CENTS = 10_000_000
+NEW_CAPITAL_CENTS = 50_000_000
+CONTRIBUTION_CENTS = NEW_CAPITAL_CENTS - ORIGINAL_CAPITAL_CENTS
 
 
 def cents(value):
@@ -21,8 +28,27 @@ def withdrawal_tier(stage):
     return (300000 + (stage - 3) * 100000) * 100, (200000 + (stage - 3) * 100000) * 100
 
 
-def withdrawal_plan(equity_cents, stage):
+WITHDRAWAL_POLICIES = ('profit_amount', 'return_rate')
+
+
+def account_withdrawal_tier(store, stage, account='DEMO_PAPER'):
+    """Read the schedule approved with the account's capital contribution."""
     threshold, retain = withdrawal_tier(stage)
+    row = store.db.execute('SELECT initial_cents FROM paper_accounts WHERE id=?', (account,)).fetchone()
+    if row is None or row['initial_cents'] <= ORIGINAL_CAPITAL_CENTS:
+        return threshold, retain
+    if account != 'DEMO_PAPER' or row['initial_cents'] != NEW_CAPITAL_CENTS:
+        raise ValueError('模拟本金与已支持的提取档位不匹配')
+    policy = _capital_change_policy(store.db, account)
+    if policy == 'profit_amount':
+        return threshold + CONTRIBUTION_CENTS, retain + CONTRIBUTION_CENTS
+    if policy == 'return_rate':
+        return threshold * NEW_CAPITAL_CENTS // ORIGINAL_CAPITAL_CENTS, retain * NEW_CAPITAL_CENTS // ORIGINAL_CAPITAL_CENTS
+    raise ValueError('缺少与增资本金一致的提取档位凭证')
+
+
+def withdrawal_plan(equity_cents, stage, *, tier=None):
+    threshold, retain = tier if tier is not None else withdrawal_tier(stage)
     trigger = equity_cents > threshold
     return {"stage": stage, "threshold_cents": threshold, "retain_cents": retain,
             "triggered": trigger, "planned_cents": equity_cents - retain if trigger else 0}
@@ -30,6 +56,77 @@ def withdrawal_plan(equity_cents, stage):
 
 def total_profit(equity_cents, withdrawn_cents, external_capital_cents):
     return equity_cents + withdrawn_cents - external_capital_cents
+
+
+def _capital_change_policy(db, account='DEMO_PAPER'):
+    rows = db.execute(
+        "SELECT * FROM paper_flows WHERE account_id=? AND kind='SIMULATED_CONTRIBUTION'",
+        (account,)).fetchall()
+    if not rows:
+        return None
+    flow = rows[0]
+    for policy in WITHDRAWAL_POLICIES:
+        reference = CAPITAL_REFERENCE_PREFIX + policy
+        if (account == 'DEMO_PAPER' and len(rows) == 1 and flow['id'] == digest(reference)
+                and flow['reference'] == reference and flow['amount_cents'] == CONTRIBUTION_CENTS):
+            return policy
+    raise ValueError('模拟追加本金流水与目标不一致')
+
+
+def apply_paper_capital_increase(store, config, at, *, withdrawal_policy):
+    """Apply the authorized CNY 400,000 contribution once, keeping the original seed flow."""
+    from . import approvals, portfolio_risk
+    from .paper import account_inside_transaction
+    if config.get('mode') != 'paper' or config.get('deployment_role') not in ('cloud', 'standalone'):
+        raise ValueError('只能在权威模拟账本调整本金')
+    if withdrawal_policy not in WITHDRAWAL_POLICIES:
+        raise ValueError('需要明确选择利润提取档位口径')
+    at = normalize_time(at)
+    reference = CAPITAL_REFERENCE_PREFIX + withdrawal_policy
+    receipt = {'flow_id': digest(reference), 'reference': reference, 'withdrawal_policy': withdrawal_policy,
+               'account_id': 'DEMO_PAPER', 'amount_cents': CONTRIBUTION_CENTS, 'capital_cents': NEW_CAPITAL_CENTS}
+    with approvals.atomic(store):
+        db = store.db
+        row = db.execute("SELECT * FROM paper_accounts WHERE id='DEMO_PAPER'").fetchone()
+        seed = db.execute("SELECT * FROM paper_flows WHERE account_id='DEMO_PAPER' AND kind='SIMULATED_INITIAL'").fetchall()
+        if (not row or len(seed) != 1 or seed[0]['amount_cents'] != ORIGINAL_CAPITAL_CENTS
+                or seed[0]['reference'] != 'DEMO_PAPER:initial' or seed[0]['id'] != digest('DEMO_PAPER:initial')):
+            raise ValueError('原始模拟本金流水与账户不一致')
+        prior_policy = _capital_change_policy(db)
+        if prior_policy:
+            if prior_policy != withdrawal_policy or row['initial_cents'] != NEW_CAPITAL_CENTS:
+                raise ValueError('已入账的本金或提取档位口径不一致')
+            return {**receipt, 'status': 'ALREADY_APPLIED'}
+        if row['initial_cents'] != ORIGINAL_CAPITAL_CENTS or seed[0]['created_at'] > at:
+            raise ValueError('仅可对已有十万元本金账户执行本次调整')
+        before = account_inside_transaction(store, at)
+        if before['orders']:
+            raise ValueError('存在未结束的模拟委托')
+        threshold, _ = withdrawal_tier(before['current_stage'])
+        if before['withdrawal_pending'] or before['withdrawal_reserved_cents'] or before['equity_cents'] > threshold:
+            raise ValueError('当前提取周期须在追加本金前核对')
+        if not portfolio_risk.valuation_ready(store, before, at):
+            raise ValueError('追加本金需要可核算份额的完整估值')
+        risk = portfolio_risk.evaluate_inside(store, config, at, before)
+        if 'capital_units' not in risk or risk.get('historical_cashflow_gap'):
+            raise ValueError('追加本金缺少可靠的单位净值')
+        old_units = portfolio_risk.capital_units(risk)
+        portfolio_risk.adjust_flow_units_inside(store, risk, at, before['equity_cents'], CONTRIBUTION_CENTS)
+        db.execute('INSERT INTO paper_flows VALUES(?,?,?,?,?,?)',
+                   (receipt['flow_id'], 'DEMO_PAPER', 'SIMULATED_CONTRIBUTION', CONTRIBUTION_CENTS, reference, at))
+        db.execute("UPDATE paper_accounts SET cash_cents=cash_cents+?, initial_cents=? WHERE id='DEMO_PAPER'",
+                   (CONTRIBUTION_CENTS, NEW_CAPITAL_CENTS))
+        after = account_inside_transaction(store, at)
+        new_units = portfolio_risk.capital_units(portfolio_risk.state(store))
+        if (after['cash_cents'] != before['cash_cents'] + CONTRIBUTION_CENTS
+                or after['equity_cents'] != before['equity_cents'] + CONTRIBUTION_CENTS
+                or total_profit(after['equity_cents'], after['withdrawn_cents'], after['initial_cents'])
+                    != total_profit(before['equity_cents'], before['withdrawn_cents'], before['initial_cents'])
+                or Fraction(before['equity_cents']) / old_units != Fraction(after['equity_cents']) / new_units):
+            raise ValueError('追加后现金、损益或份额对账不一致')
+        return {**receipt, 'status': 'APPLIED', 'before_cash_cents': before['cash_cents'],
+                'after_cash_cents': after['cash_cents'], 'before_equity_cents': before['equity_cents'],
+                'after_equity_cents': after['equity_cents']}
 
 
 def transfer_inside(store, at, amount_cents, reference):
@@ -76,12 +173,18 @@ class PaperLedger:
         self.db = store.db
         self.store = store
 
-    def initialize(self, account="DEMO_PAPER", initial_cents=10000000):
-        if not 0 < initial_cents <= 10000000:
+    def initialize(self, account="DEMO_PAPER", initial_cents=None):
+        explicit = initial_cents is not None
+        if not explicit:
+            initial_cents = ORIGINAL_CAPITAL_CENTS
+        if not 0 < initial_cents <= ORIGINAL_CAPITAL_CENTS:
             raise ValueError("模拟初始本金必须在0至100000元之间")
         with self.db:
             old = self.db.execute("SELECT * FROM paper_accounts WHERE id=?", (account,)).fetchone()
             if old:
+                if (not explicit and account == 'DEMO_PAPER' and old['initial_cents'] == NEW_CAPITAL_CENTS
+                        and _capital_change_policy(self.db, account)):
+                    return
                 if old["initial_cents"] != initial_cents:
                     raise ValueError("禁止隐式修改既有模拟本金")
                 return
@@ -101,7 +204,8 @@ class PaperLedger:
             if old:
                 self.db.commit()
                 return dict(old)
-            p = withdrawal_plan(equity_cents, a["current_stage"])
+            stage = a["current_stage"]
+            p = withdrawal_plan(equity_cents, stage, tier=account_withdrawal_tier(self.store, stage, account))
             if not p["triggered"]:
                 self.db.commit()
                 return p

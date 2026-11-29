@@ -3,8 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import json
 
 from ashare import digest
+from ashare.research import sizing
 from ashare.finance import PaperLedger
 from ashare.pipeline import load_config
 from ashare.storage import Store, normalize_time
@@ -40,6 +42,25 @@ class WithdrawalReportingTests(unittest.TestCase):
 
     def execution(self):
         return digest.execution(self.store, self.cfg, self.a, self.b)
+
+    def test_contribution_preserves_historical_sizing_and_profit_between_marks(self):
+        self.mark('before', '2026-09-22T15:00', 10_300_000)
+        funding_at = self.stamp('2026-09-23T10:00')
+        with self.store.db:
+            self.store.db.execute("UPDATE paper_accounts SET initial_cents=50000000, cash_cents=cash_cents+40000000")
+            self.store.db.execute("INSERT INTO paper_flows VALUES(?,?,'SIMULATED_CONTRIBUTION',?,?,?)",
+                                  ('topup', 'DEMO_PAPER', 40_000_000, 'test:topup', funding_at))
+        self.assertEqual(sizing(self.store, self.cfg, 'sh600900', self.stamp('2026-09-23T09:59'))['equity_cents'], 10_300_000)
+        self.assertEqual(sizing(self.store, self.cfg, 'sh600900', funding_at)['equity_cents'], 50_300_000)
+        self.mark('after', '2026-09-23T15:00', 50_310_500)
+        self.assertEqual(self.execution()['cashflow_adjusted_change_cents'], 10_500)
+        # Both full marks are authoritative even if a retained replica lacks the flow.
+        with self.store.db:
+            self.store.db.execute("DELETE FROM paper_flows WHERE id='topup'")
+            for identity, invested in [('before', 10_000_000), ('after', 50_000_000)]:
+                self.store.db.execute("UPDATE equity_marks SET payload_json=? WHERE id=?",
+                                      (json.dumps({'initial_cents': invested}), identity))
+        self.assertEqual(self.execution()['cashflow_adjusted_change_cents'], 10_500)
 
     def test_pure_withdrawal_reduces_assets_but_has_zero_investment_loss(self):
         self.mark('before', '2026-09-22T15:00', 16_000_000)

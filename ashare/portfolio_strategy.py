@@ -1,6 +1,7 @@
 """Versioned portfolio decisions over existing research; never replaces native entry/risk gates."""
 from .universe import company_targets
 from .exposure import symbol_cap_pct, buy_blocker
+from .finance import ORIGINAL_CAPITAL_CENTS
 
 import json
 import uuid
@@ -176,6 +177,7 @@ def snapshot(store, config, at):
         'orders': orders, 'withdrawals': a['withdrawal_reserved_cents'], 'halted': state(store)['halted'],
         **({'cost_state': cost_state} if cost_state is not None else {})}))
     return {'version': VERSION, 'as_of': at, 'guard': guard,
+        'initial_cents': a['initial_cents'],
         'account': {k:a[k] for k in ('cash_cents','equity_cents','available_cents','reserved_cents','withdrawal_reserved_cents','market_value_cents')},
         'valuation_ready': valuation_ready(store,a,at), 'halted': state(store)['halted'], 'cost_state': cost_state, 'orders': orders,
         'gross_cap_bps': int(gross_cap_pct(store, config, at)[0]*100), 'symbol_cap_bps': symbol_cap_pct(store,config,at)*100,
@@ -421,6 +423,8 @@ def publication_changes(packet, fresh):
             changes.append('COST_CHANGED:' + key)
     if packet['account'].get('cash_cents') != fresh['account'].get('cash_cents'):
         changes.append('CASH_CHANGED')
+    if packet.get('initial_cents') != fresh.get('initial_cents'):
+        changes.append('CONTRIBUTED_CAPITAL_CHANGED')
     if packet['account'].get('withdrawal_reserved_cents') != fresh['account'].get('withdrawal_reserved_cents'):
         changes.append('WITHDRAWAL_CHANGED')
     if packet.get('orders') != fresh.get('orders'):
@@ -513,6 +517,7 @@ def run(store, config, at=None, model_fn=None, clock=now):
         validate(result,fresh)
         candidates = current_items
         payload = {**result,'as_of':at,'input_guard':packet['guard'], 'account':packet['account'],
+                   'initial_cents':packet['initial_cents'],
                    'decisions':[{**candidates[d['key']],**d} for d in result['decisions']],**identity}
         payload['publication_audit'] = publication_audit(packet,fresh,model_choices,result,completed,observed_hits=observed_hits)
         portfolio_history.freeze(store,payload['decisions'],rid)
@@ -682,6 +687,10 @@ def buy_budget(store, config, route, identity, at, a, exclude_order=None):
         if not permit(store,config,d['symbol'],at):raise ValueError('名单依据待复核，暂停新买入')
         if route=='dynamic' and d['symbol'] in {m['symbol'] for m in company_targets(store,config,at)}:raise ValueError('该证券已由统一公司研究管理')
     current = active(store,at); bykey = {x['key']:x for x in current['payload']['decisions']}
+    # A percentage authorized against the original account cannot spend a new contribution.
+    capital = a.get('initial_cents', 0)
+    if capital > ORIGINAL_CAPITAL_CENTS and current['payload'].get('initial_cents') != capital:
+        raise ValueError('增资后须按新本金重新发布组合，暂停新增买入')
     def reserved(keys):
         return sum(o['reserved_cents'] for o in a['orders'] if o['side']=='BUY' and o['id']!=exclude_order and order_key(o) in keys)
     budget = a['equity_cents']*d['target_bps']//10000-position_value(store,a,d,at)-reserved({d['key']})
