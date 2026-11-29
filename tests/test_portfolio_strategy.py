@@ -37,6 +37,23 @@ class PortfolioStrategyTests(unittest.TestCase):
         self.assertEqual(result['status'],'SUCCEEDED',result)
         return result
 
+    def test_budget_requires_new_portfolio_after_capital_increase(self):
+        from ashare.paper import account
+        from ashare.finance import apply_paper_capital_increase
+
+        self.quote('BTC')
+        self.plan('BTC')
+        actions = {'global:BTC': {'action':'ALLOW', 'target_bps':100}}
+        self.approve(actions)
+        apply_paper_capital_increase(self.store, self.cfg, self.at, withdrawal_policy='profit_amount')
+        funded = account(self.store, self.at)
+        with self.assertRaisesRegex(ValueError, '按新本金重新发布组合'):
+            ps.buy_budget(self.store, self.cfg, 'global', 'BTC', self.at, funded)
+        later = self.later(10)
+        self.approve(actions, at=later)
+        self.assertEqual(ps.buy_budget(self.store, self.cfg, 'global', 'BTC', later, funded),
+                         funded['equity_cents'] // 100)
+
     def enter(self,asset='BTC',target=500):
         q=self.quote(asset)
         from ashare.global_research import active_plan

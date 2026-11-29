@@ -388,6 +388,11 @@ def execution(store, config, a, b):
     # a transfer after the last mark must not appear as investment profit.
     equity_change = end['equity_cents'] - start['equity_cents'] if start and end else None
     withdrawn_change = end['withdrawn_cents'] - start['withdrawn_cents'] if start and end else None
+    contribution = None
+    if start and end:
+        from .reporting import contributed_between
+        contribution = contributed_between(store, start['at'], end['at'], _json(start['payload_json'], {}).get('initial_cents'),
+                                           _json(end['payload_json'], {}).get('initial_cents'))
     withdrawals = _rows(store, "SELECT amount_cents FROM paper_flows WHERE kind='SIMULATED_WITHDRAWAL' AND created_at>=? AND created_at<?", (a, b))
     positions = []
     if end:
@@ -418,7 +423,8 @@ def execution(store, config, a, b):
             'equity_start_cents': start['equity_cents'] if start else None, 'equity_end_cents': end['equity_cents'] if end else None,
             'marked_start_at': start['at'] if start else None, 'equity_change_cents': equity_change,
             'withdrawal_change_cents': withdrawn_change,
-            'cashflow_adjusted_change_cents': equity_change + withdrawn_change if equity_change is not None else None,
+            'contribution_change_cents': contribution,
+            'cashflow_adjusted_change_cents': equity_change + withdrawn_change - contribution if equity_change is not None else None,
             'withdrawals': {'count': len(withdrawals), 'amount_cents': -sum(r['amount_cents'] for r in withdrawals)},
             'cash_end_cents': end['cash_cents'] if end else None, 'marked_at': end['at'] if end else None,
             'positions': positions[:8], 'risk': {k: risk.get(k) for k in ('status', 'halted', 'drawdown_bps', 'peak_equity_cents') if k in risk}}
@@ -835,8 +841,9 @@ def markdown(d):
     if e['equity_end_cents'] is not None:
         L.append(f"- 总资产 {_yuan(e['equity_end_cents'])} 元；现金 {_yuan(e['cash_end_cents'])} 元（估值于 {_md(e['marked_at'])}）。")
         if e.get('cashflow_adjusted_change_cents') is not None:
+            deposit = f"追加模拟本金 {_yuan(e['contribution_change_cents'])} 元，" if e.get('contribution_change_cents') else ''
             L.append(f"- 两次估值之间（{_md(e.get('marked_start_at'))} 至 {_md(e['marked_at'])}）：资产变化 {e['equity_change_cents']/100:+,.2f} 元，"
-                     f"模拟利润提取 {_yuan(e['withdrawal_change_cents'])} 元；剔除提取影响后的投资损益 {e['cashflow_adjusted_change_cents']/100:+,.2f} 元。")
+                     f"{deposit}模拟利润提取 {_yuan(e['withdrawal_change_cents'])} 元，扣除资金进出后的投资损益 {e['cashflow_adjusted_change_cents']/100:+,.2f} 元。")
         else:
             L.append('- 缺少完整的起始估值，投资损益暂不能计算。')
     if e['positions']:

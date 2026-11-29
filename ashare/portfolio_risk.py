@@ -1,7 +1,6 @@
 """A persistent, shared, cashflow-adjusted high-water drawdown circuit breaker.
 
-The account currently permits initial capital and withdrawals only. Unitized
-NAV adjusts units at each reconciled transfer so withdrawals are not losses.
+Unitized NAV adjusts units at each reconciled external cash flow.
 No inferred or cost-fallback valuations can set a new high-water mark.
 """
 import json
@@ -133,9 +132,20 @@ def adjust_withdrawal_inside(store, at, amount_cents):
     a = account_inside_transaction(store, at)
     if not valuation_ready(store, a, at) or amount_cents >= a['equity_cents']:
         raise ValueError('提取时估值不足，无法核算单位净值')
+    adjust_flow_units_inside(store, previous, at, a['equity_cents'], -amount_cents)
+
+
+def adjust_flow_units_inside(store, previous, at, equity_before, cash_flow):
+    """Book shares at the exact pre-flow NAV using the caller's verified valuation."""
+    if not store.db.in_transaction:
+        raise RuntimeError('份额记账需要资金事务')
     before_units = capital_units(previous)
-    units = before_units*Fraction(a['equity_cents']-amount_cents, a['equity_cents'])
-    previous.update(capital_units=str(decimal_ratio(units)), capital_units_ratio=[units.numerator, units.denominator],
-                    equity_cents=a['equity_cents']-amount_cents,
-                    unit_nav=str(decimal_ratio(Fraction(a['equity_cents'])/before_units)), last_transfer_at=at)
+    equity_after = equity_before + cash_flow
+    if before_units <= 0 or equity_before <= 0 or equity_after <= 0:
+        raise ValueError('资金变更需要正的净值和份额')
+    units = before_units * Fraction(equity_after, equity_before)
+    previous = dict(previous, capital_units=str(decimal_ratio(units)),
+                    capital_units_ratio=[units.numerator, units.denominator],
+                    equity_cents=equity_after, unit_nav=str(decimal_ratio(Fraction(equity_before)/before_units)),
+                    last_transfer_at=at)
     store.db.execute('UPDATE portfolio_risk SET updated_at=?,payload_json=? WHERE id=?', (at, json.dumps(previous), 'DEMO_PAPER'))

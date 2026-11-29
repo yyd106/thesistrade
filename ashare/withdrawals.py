@@ -214,7 +214,7 @@ def refresh_inside(store, config, at):
     account = _account(store, at)
     portfolio_risk.evaluate_inside(store, config, at, account)
     account = _account(store, at)
-    threshold, retain = finance.withdrawal_tier(account['current_stage'])
+    threshold, retain = finance.account_withdrawal_tier(store, account['current_stage'])
     row = store.db.execute('SELECT * FROM withdrawal_cycles WHERE account_id=? AND stage=?', (ACCOUNT, account['current_stage'])).fetchone()
     legacy = store.db.execute("SELECT * FROM paper_withdrawals WHERE account_id=? AND stage=? AND status!='COMPLETED'", (ACCOUNT, account['current_stage'])).fetchone()
     ready = portfolio_risk.valuation_ready(store, account, at)
@@ -238,6 +238,7 @@ def refresh_inside(store, config, at):
             if not (ready and data.get('rearm_below') and account['equity_cents'] > threshold):
                 return status(store, config, at)
             data.pop('rearm_below', None)
+            data.update(threshold_cents=threshold, retain_cents=retain)
         if row['status'] != 'COMPLETED':
             for table in ('paper_orders', 'dynamic_orders', 'global_orders'):
                 store.db.execute("UPDATE "+table+" SET status='CANCELLED',reserved_cents=0 WHERE side='BUY' AND status IN ('OPEN','PARTIAL')")
@@ -280,7 +281,7 @@ def status(store, config, at=None):
                 'blockers': [{'code': 'NOT_SYNCED', 'message': '尚未收到云端模拟提取摘要，等待同步'}]}
     account = _account(store, at) if store.db.execute('SELECT 1 FROM paper_accounts WHERE id=?', (ACCOUNT,)).fetchone() else None
     stage = account['current_stage'] if account else 1
-    threshold, retain = finance.withdrawal_tier(stage)
+    threshold, retain = finance.account_withdrawal_tier(store, stage)
     rows = _cycles(store)
     row = next((r for r in rows if r['stage'] == stage), None)
     current = _cycle(row) if row else None

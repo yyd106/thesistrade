@@ -24,6 +24,9 @@ def main():
     sub.add_parser("status")
     sub.add_parser("doctor")
     sub.add_parser("backup")
+    capital = sub.add_parser("fund-paper-500k", help="向现有模拟账户追加 40 万元，使累计投入达到 50 万元")
+    capital.add_argument("--withdrawal-policy", required=True, choices=("profit_amount", "return_rate"),
+                         help="profit_amount 保留各档盈利金额，return_rate 保留各档收益比例")
     for name in ('collect','cycle','research','slot','review','settle','industry_research'):
         p=sub.add_parser(name)
         p.add_argument('--without-model',action='store_true')
@@ -130,6 +133,18 @@ def main():
     cfgp.add_argument('--approval', '--approval-id', dest='approval_id', help='本次精确设置变更的审批请求编号')
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.command == "fund-paper-500k":
+        if config.get("deployment_role") != "cloud" or config.get("mode") != "paper":
+            parser.error("请在权威云端模拟账本上执行。")
+        from .finance import apply_paper_capital_increase
+        store = Store(config["data_dir"])
+        try:
+            receipt = apply_paper_capital_increase(store, config, now(),
+                                                   withdrawal_policy=args.withdrawal_policy)
+        finally:
+            store.close()
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
     handled = extended(args, config)
     if handled is not None:
         print(json.dumps(handled, ensure_ascii=False, indent=2));return

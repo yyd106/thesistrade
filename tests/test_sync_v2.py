@@ -44,6 +44,24 @@ class SyncV2Tests(unittest.TestCase):
             if not packet['more']:
                 return packet
 
+    def test_funded_account_page_includes_receipt_without_skipping_flows(self):
+        from ashare.finance import CAPITAL_REFERENCE_PREFIX
+        from ashare.storage import digest
+        reference = CAPITAL_REFERENCE_PREFIX + 'profit_amount'
+        with self.cloud.db:
+            self.cloud.db.execute("UPDATE paper_accounts SET initial_cents=50000000,cash_cents=cash_cents+40000000")
+            self.cloud.db.execute("INSERT INTO paper_flows VALUES(?,?,'SIMULATED_CONTRIBUTION',?,?,?)",
+                                  (digest(reference), 'DEMO_PAPER', 40000000, reference, self.at))
+        for protocol in (1, 2):
+            packet = self.transact(lambda: ledger.export_ledger(self.cloud, {}, self.at, limit=1, body={'protocol': protocol}))
+            self.assertTrue(packet['more'])
+            self.assertEqual(packet['cursors']['paper_flows'], 1)
+            self.assertEqual({flow['kind'] for flow in packet['tables']['paper_flows']},
+                             {'SIMULATED_INITIAL', 'SIMULATED_CONTRIBUTION'})
+            ledger.import_ledger(self.store, self.cfg, packet)
+            self.assertEqual(ledger.rows(self.store,'paper_accounts')[0]['initial_cents'], 50000000)
+            self.assertEqual(len(ledger.rows(self.store,'paper_flows',"WHERE reference=?", (reference,))), 1)
+
     def cloud_fill(self):
         body = self.publication(overrides={'global:BTC': {'action': 'ALLOW', 'target_bps': 100}});self.receive(body)
         from ashare.global_market import latest, targets

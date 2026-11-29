@@ -166,7 +166,8 @@ def accounting(portfolio, store=None, known_at=None, positions=None):
         cumulative_tax = -sum(row['amount_cents'] for row in taxes) if initial else portfolio.get('cumulative_dividend_tax_cents')
         net = cumulative - cumulative_tax if type(cumulative) is int and type(cumulative_tax) is int else portfolio.get('cumulative_net_dividend_cents')
         withdrawn = -sum(row['amount_cents'] for row in flows if row['kind'] == 'SIMULATED_WITHDRAWAL')
-        account = equity + withdrawn - sum(row['amount_cents'] for row in initial) if type(equity) is int and initial else None
+        contributed = sum(row['amount_cents'] for row in flows if row['kind'] in ('SIMULATED_INITIAL', 'SIMULATED_CONTRIBUTION'))
+        account = equity + withdrawn - contributed if type(equity) is int and initial else None
         difference = account - trading - net if type(trading) is int and account is not None and type(net) is int else None
         basis = 'FROZEN_EQUITY_WITH_LEDGER_FLOWS' if account is not None else 'TRADE_PNL_PLUS_LEDGER_DIVIDENDS'
         if account is None and type(trading) is int and type(net) is int:

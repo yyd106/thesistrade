@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import sources
-from .finance import PaperLedger, withdrawal_tier
+from .finance import PaperLedger, account_withdrawal_tier
 from .model import run_codex
 from .storage import Store, now, digest, json_write, atomic_write
 
@@ -137,7 +137,7 @@ def build_packet(store, run_id, config, as_of):
             checks.extend({**dict(r), "cached_from_run": cached["id"]} for r in store.db.execute("SELECT source,symbol,status,detail,checked_at FROM source_checks WHERE run_id=?", (cached["id"],)))
     account = store.db.execute("SELECT * FROM paper_accounts WHERE id='DEMO_PAPER'").fetchone()
     stage = account["current_stage"] if account else 1
-    threshold, retain = withdrawal_tier(stage)
+    threshold, retain = account_withdrawal_tier(store, stage)
     prior = store.db.execute("SELECT r.as_of,s.result_json FROM research s JOIN runs r ON r.id=s.run_id WHERE s.model_status='SUCCEEDED' AND r.as_of<=? ORDER BY r.as_of DESC LIMIT 1", (as_of,)).fetchone()
     previous = None
     if prior:

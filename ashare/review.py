@@ -126,6 +126,7 @@ def run_review(store,config,end=None,use_model=True,model_fn=None,clock=now):
         mark=dict(row) if row else None
         if mark:
             allocation=json.loads(mark['payload_json'])
+            mark['initial_cents']=allocation.get('initial_cents')
             if 'watchlist_equity_cents' in allocation:
                 mark['watchlist_equity_cents']=allocation['watchlist_equity_cents']
         marks.append(mark)
@@ -137,7 +138,12 @@ def run_review(store,config,end=None,use_model=True,model_fn=None,clock=now):
         'cashflow_adjusted_change_between_marks_cents':None,'mark_times':[m['at'] if m else None for m in marks],
         'notice':'未平仓不计算最终胜率；已实现损益含对应成本和费用；提取为资金流。净值差只覆盖实际估值时点。'}
     if all(m and m['complete'] for m in marks):
-        stats['cashflow_adjusted_change_between_marks_cents']=marks[1].get('watchlist_equity_cents',marks[1]['equity_cents'])-marks[0].get('watchlist_equity_cents',marks[0]['equity_cents'])+marks[1]['withdrawn_cents']-marks[0]['withdrawn_cents']
+        from .reporting import contributed_between
+        first, last = marks
+        contribution = contributed_between(store, first['at'], last['at'], first['initial_cents'], last['initial_cents'])
+        stats['cashflow_adjusted_change_between_marks_cents'] = (
+            last.get('watchlist_equity_cents', last['equity_cents']) - first.get('watchlist_equity_cents', first['equity_cents'])
+            + last['withdrawn_cents'] - first['withdrawn_cents'] - contribution)
     if any(m and 'watchlist_equity_cents' in m for m in marks):
         stats['notice']+=' 观察栏净值差剔除动态线路损益；原始现金与总资产仍为共用账户快照。'
     # Saved Slot inputs preserve prices/plans then known. Never join today's active plan as historical input.

@@ -103,13 +103,15 @@ class ReviewPresentationTests(unittest.TestCase):
     def test_zero_period_dividend_does_not_erase_lifetime_account_profit(self):
         row, payload = insert_review_fixture(self.store)
         self.flow('initial', 'SIMULATED_INITIAL', 10000000, OLD)
+        self.flow('contribution', 'SIMULATED_CONTRIBUTION', 40000000, '2026-09-30T09:59:00+00:00')
+        self.flow('later-contribution', 'SIMULATED_CONTRIBUTION', 9000, row['window_end'])
         self.flow('prior-dividend', 'CASH_DIVIDEND', 25100, '2026-09-30T10:00:00+00:00')
         # Credits at the exclusive cutoff and those from another account do not count.
         self.flow('future-dividend', 'CASH_DIVIDEND', 12300, row['window_end'])
         self.flow('other-dividend', 'CASH_DIVIDEND', 45600, OLD, 'OTHER_ACCOUNT')
         daily = payload['facts']['daily_portfolio']
         daily['totals']['cumulative_profit_cents'] = 7921
-        daily['closing'].update(cumulative_realized_cents=-26179, unrealized_cents=34100, equity_cents=10033021)
+        daily['closing'].update(cumulative_realized_cents=-26179, unrealized_cents=34100, equity_cents=50033021)
         before = copy.deepcopy(payload)
         changes = self.store.db.total_changes
         display = projection(self.store, row, payload, AT)['daily']
