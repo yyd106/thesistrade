@@ -77,6 +77,7 @@ def parse_feed(raw,source):
  return rows
 
 def collect(store,start,end,at,fetch_fn=None,config=None):
+ if (config or {}).get('manual_stock_scope'):return {'added':0,'status':'DISABLED','failures':[]}
  from . import news_polling
  from .sec_source import Client, HOSTS, SECUnavailable, availability, contact, reject_private_value
  fetch_fn=fetch_fn or data.fetch;result={'added':0,'window_counts':{},'failures':[],'skipped_sources':[],'paused_sources':{}}

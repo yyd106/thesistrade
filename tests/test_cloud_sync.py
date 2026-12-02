@@ -37,6 +37,48 @@ class CloudSyncTests(unittest.TestCase):
         with patch('ashare.cloud_sync.display_packet',return_value={}),patch('ashare.cloud_sync.now',return_value=at):sync.queue_publication(self.store,self.cfg,result['decision_id'])
         return json.loads(self.store.db.execute('SELECT payload_json FROM cloud_outbox WHERE id=?',(result['decision_id'],)).fetchone()[0])
     def receive(self,body,at=None):return self.transact(lambda:sync.receive_strategy(self.cloud,self.cloud_cfg,body,at or self.at))
+    def test_cloud_dashboard_and_guest_take_current_scope_from_signed_config(self):
+        from ashare import cloud_dashboard, privacy, stock_scope
+        cn=[{'symbol':'sh600519','name':'测试股'}]
+        us=[{'symbol':'US:ACME','name':'Acme'}]
+        display={'watchlist':[], 'reviews':[], 'observation':{'items':[{'asset':'GOLD','category':'COMMODITY'}]},
+                 'schedule':{'manual_stock_scope':True,'manual_us_stocks':[{'symbol':'US:OLD','name':'旧'}],
+                             'collection':['02:00']}, 'dynamic':{'global':{'items':[{'id':'old-news'}]}}}
+        with self.cloud.db:
+            runtime.put(self.cloud,'display',display)
+        with patch('ashare.cloud_dashboard.now',return_value=self.at):
+            before=cloud_dashboard.status(self.cloud,self.cloud_cfg)
+            self.assertFalse(before['schedule'].get('manual_stock_scope',False))
+            with self.cloud.db:
+                runtime.put(self.cloud,stock_scope.FEATURE,{'watchlist':cn,'manual_us_stocks':us})
+            scoped=cloud_dashboard.status(self.cloud,self.cloud_cfg)
+        self.assertEqual(scoped['dynamic']['global']['items'],[])
+        self.assertEqual(scoped['fixed_watchlist'],cn)
+        self.assertEqual(scoped['schedule']['collection'],['08:00','12:00','20:00'])
+        self.assertEqual(scoped['schedule']['rest_collection'],['20:00'])
+        self.assertEqual(scoped['schedule']['manual_us_stocks'],us)
+        self.assertEqual({w['asset'] for w in scoped['observation']['items']},{'US:ACME','sh600519'})
+        scoped['schedule']['manual_us_stocks'][0]['internal_note']='private'
+        public=privacy.guest_status(scoped)
+        self.assertTrue(public['schedule']['manual_stock_scope'])
+        self.assertEqual(public['schedule']['manual_us_stocks'],[{'symbol':'US:ACME','name':'Acme'}])
+
+    def test_fresh_and_replayed_receipts_keep_original_cloud_arrival(self):
+        body = self.publication()
+        first = self.receive(body, self.later(10))
+        retry = self.receive(body, self.later(50))
+        self.assertEqual((first['received_at'], retry['received_at']), (self.later(10), self.later(10)))
+        self.assertEqual(retry['completed_at'], body['completed_at'])
+
+    def test_wrong_upload_ack_leaves_bundle_pending(self):
+        body = self.publication()
+        with patch('ashare.cloud_sync.now',return_value=self.later(20)), patch('ashare.cloud_sync.request',
+                return_value={'status':'ACCEPTED','bundle_id':'other'}):
+            with self.assertRaisesRegex(ValueError,'当前策略版本'):
+                sync.flush(self.store,self.cfg)
+        status = self.store.db.execute('select status from cloud_outbox where id=?',(body['bundle_id'],)).fetchone()[0]
+        self.assertEqual(status,'PENDING')
+
     def test_signed_body_identity_path_time_and_tampering(self):
         raw=protocol.packed({'sample':1});h=protocol.signed_headers(self.cfg,'/api/sync/strategy',raw,self.at)
         self.assertEqual(protocol.verify(self.cloud_cfg,'/api/sync/strategy',raw,h,self.at),h['X-Research-Nonce'])

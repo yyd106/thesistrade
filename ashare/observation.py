@@ -80,7 +80,13 @@ def sync_event(store,event_id,analysis,at,assets):
    (asset,at,at,json.dumps(spec,ensure_ascii=False)))
   store.db.execute('INSERT OR REPLACE INTO macro_watch_links VALUES(?,?,?,?)',(asset,event_id,at,json.dumps(impact,ensure_ascii=False)))
 
-def all_items(store,at):
+def all_items(store,at,config=None):
+ if (config or {}).get('manual_stock_scope'):
+  from .stock_scope import members
+  return [dict(asset=row['symbol'],symbol=row['symbol'],name=row['name'],category=row['category'],
+               kind='STOCK',links=[],status='WATCHING',direction='UNCLEAR',strength='UNKNOWN',
+               conflicting=False,added_at=None,updated_at=None)
+          for row in members(store,config) if row['membership']=='CORE']
  from .macro_impact import context
  assessments=context(store,at)
  items=[]
@@ -129,12 +135,15 @@ def all_items(store,at):
 
 def view(store,at,config=None,archive_offset=0,asset=None):
  from .observation_pool import allocate
- result=allocate(store,all_items(store,at),at,config)
+ result=allocate(store,all_items(store,at,config),at,config)
  from .global_market import latest
  from .global_paper import balance
  from .global_research import active_plan
  held=balance(store,at)['positions']
  for item in result['items']:
+  if (config or {}).get('manual_stock_scope'):
+   from .external_news import company_news_evidence
+   item['company_news']=[{k:r[k] for k in ('title','url','published_at')} for r in company_news_evidence(store,item['asset'],at)]
   q=latest(store,item['asset'],at)
   item['spot_quote']=q
   item['position']=held.get(item['asset'])

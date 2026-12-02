@@ -16,8 +16,12 @@ def trade_guidance(store,config,symbol,plan,packet,at):
     coverage={m['doc_id']:m for m in packet.get('mandatory_coverage',[])}
     current=[d for scope in (symbol,'MARKET') for d in store.documents_as_of(at,scope)]
     full_by_url={d['url']:d for d in current if d['cloud_allowed'] and d['kind'] not in ('announcement_metadata','news_brief','news_index')}
+    fixed=bool(config.get('manual_stock_scope'))
     scheduled='、'.join(config['collection_times'])
     automatic=('每天 '+scheduled+' 自动抓取并研究。' if config['scheduler_enabled'] else '自动运行已暂停，需要手动更新研究，或在设置中恢复自动运行。')
+    if fixed:
+        automatic=('系统按交易日和休市日的固定研究时段采集并核对整份名单。' if config['scheduler_enabled']
+                   else '自动调度已暂停，恢复后按固定时段研究整份名单。')
     groups=[];buckets={}
     def add(key,title,why,waiting,user_action,release,*,documents=None,run=None):
         item={'key':key,'title':title,'why':why,'waiting':waiting,'user_action':user_action,'release':release,
@@ -50,6 +54,8 @@ def trade_guidance(store,config,symbol,plan,packet,at):
                 waiting='；'.join(review.get('missing',[])) if review and review.get('missing') else waiting
                 action=('请打开下方实施公告核对每10股现金分红、是否送转、股权登记日及除息日。已有正文无需再下载；点击“补齐资料并重研”会重新核验。' if dividend else
                         '请提供该事项最新进展或正式结论的公告链接，以及对应案件或事项编号；需要核对影响是否仍存在，不是只确认“读过了”。')
+                if fixed and dividend:
+                    action='请核对公告中的分红方案及登记、除息日期；全名单研究窗口会复核已有正文。'
                 release=('纯现金分红的正文、日期和价格调整核验全部通过后，新研究自动解除这一事项；登记日持有的股票，分红由云端记入模拟账户；送转、配股、差异化分红未支持时会明确保留缺口；随分红发布的回购调价等公告随实施公告一并解除。' if dividend else
                          '正式结论与影响核验通过后才能解除；通用诉讼、处罚等尚不能自动判断风险已消除，需补充个案核验规则。')
                 add('event:'+value,title,why,waiting,action,release,documents=[doc],run='research')
@@ -61,7 +67,7 @@ def trade_guidance(store,config,symbol,plan,packet,at):
         if key=='SOURCE_GAP':
             source=SOURCE_NAMES.get(value,'相关资料')
             add(code,source+'尚未完整取得','这份研究计划没有通过该来源的完整性检查。',automatic,
-                '通常无需操作；可点击“更新资料并研究”重试。具体失败原因见该股票底部的失败项。',
+                '系统在全名单研究窗口重试；具体失败原因见该股票的失败项。' if fixed else '通常无需操作；可点击“更新资料并研究”重试。具体失败原因见该股票底部的失败项。',
                 '该来源重新取得并处理成功，且新研究通过此项检查。',run='cycle')
         elif key=='RESEARCH_VETO':
             stock=next((s for s in plan.get('research',{}).get('stocks',[]) if s['symbol']==symbol),{})
@@ -129,11 +135,11 @@ def trade_guidance(store,config,symbol,plan,packet,at):
         if key=='missing':
             add(key,f'有 {len(docs)} 份关键资料尚未取得正文','当前只掌握这些重要资料的标题或摘要，不能据此确认已完成研究。',
                 automatic+f" 每轮每股最多补取 {config['pdf_downloads_per_stock']} 份，优先关键未取文件；缓存文件另行复查。网络失败时不保证一轮补齐。",
-                '可从下列原文链接查阅；点击更新会继续按重要性补取，不需要逐篇手工提交。',
+                '可查阅下列原文；系统在全名单研究窗口按重要性补取。' if fixed else '可从下列原文链接查阅；点击更新会继续按重要性补取，不需要逐篇手工提交。',
                 '对应正文成功取得、关键内容经研究核对后，此项才会在新计划中消失。',documents=docs,run='cycle')
         elif key=='reading':
             add(key,f'有 {len(docs)} 份资料的关键内容待读','文件已取得，重要经营、财务或风险章节仍需分批核对；一般附录待读单独提示。',automatic,
-                '无需重新下载或再次提供文件。可以等待自动研究，也可点击“继续研究已有资料”提前处理下一批。',
+                '文件已经取得，系统在全名单研究窗口继续核对关键章节。' if fixed else '无需重新下载或再次提供文件。可以等待自动研究，也可点击“继续研究已有资料”提前处理下一批。',
                 '关键章节研究成功，并由新计划确认；每次只推进一批，不能承诺点击一次就完成。',documents=docs,run='research')
         else:
             add(key,f'有 {len(docs)} 份资料已补齐，等待研究确认','正文或修订版本已经取得，当前显示的计划仍依据此前资料。',automatic,

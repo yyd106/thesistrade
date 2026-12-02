@@ -59,7 +59,8 @@ def collect(store, run_id, config, on_ready=None):
     attempt("tencent_quotes", None, lambda: sources.collect_quotes(store, run_id, [i["symbol"] for i in company_targets(store,config)], config))
     catalog = attempt("cninfo_stock_catalog", None, lambda: sources.stock_catalog(store))
     if catalog is not None:store.check(run_id,'cninfo_stock_catalog',None,'OK','股票目录已读取')
-    attempt("official_news", "MARKET", lambda: sources.collect_news(store, run_id, config["news_url"]))
+    if not config.get("manual_stock_scope"):
+        attempt("official_news", "MARKET", lambda: sources.collect_news(store, run_id, config["news_url"]))
     if config.get('external_news_enabled',True):
         from .external_news import collect as collect_external
         attempt('external_news','MARKET',lambda:collect_external(store,run_id,config))
@@ -102,6 +103,8 @@ def build_packet(store, run_id, config, as_of):
         hits = store.search("营业收入 净利润 经营活动现金流 风险 诉讼 回购 减持 分红 业绩 负债", as_of, symbol, limit=60, cloud_only=True)
         selected, counts = [], {}
         for hit in hits:
+            if config.get('manual_stock_scope') and hit['symbol']!=symbol:
+                continue
             key = hit["doc_id"]
             if hit["extraction_quality"] == "metadata_only" or counts.get(key, 0) >= 3:
                 continue
@@ -140,14 +143,14 @@ def build_packet(store, run_id, config, as_of):
     threshold, retain = account_withdrawal_tier(store, stage)
     prior = store.db.execute("SELECT r.as_of,s.result_json FROM research s JOIN runs r ON r.id=s.run_id WHERE s.model_status='SUCCEEDED' AND r.as_of<=? ORDER BY r.as_of DESC LIMIT 1", (as_of,)).fetchone()
     previous = None
-    if prior:
+    if prior and not config.get('manual_stock_scope'):
         p = json.loads(prior["result_json"])
         previous = {"as_of": prior["as_of"], "summary": p["summary"], "next_checks": [{"symbol": s["symbol"], "next_checks": s["next_checks"]} for s in p["stocks"]], "evidence_status": "历史模型观点，只作研究线索，不是独立事实来源"}
     task = store.db.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()
     return {"schema_version": "0.1", "run_id": run_id, "kind": task["kind"] if task else "manual", "as_of": as_of, "mode": "research", "watchlist_kind": config["watchlist_kind"],
             "previous_research": previous,
             "account": {"actual_broker_account": "NOT_CONNECTED", "paper_initial_cny": account["initial_cents"] / 100 if account else None, "paper_label": "独立演示模拟现金，非实际入金", "stage": stage, "threshold_cny": threshold / 100, "retain_cny": retain / 100},
-            "retrieval": "cn-bigram-v1 / SQLite FTS5；尚未启用语义向量与OCR", "source_checks": checks,
+            "retrieval": "cn-bigram-v1 / SQLite FTS5；尚未启用语义向量；巨潮扫描公告按本机逐页识别结果核验", "source_checks": checks,
             "stocks": stocks, "evidence": list(evidence.values()),
             "limitations": ["公开研究行情延迟与授权范围未验证", "公告正文仅限额下载，清单扫描不等于全文审阅", "PDF表格布局尚未人工核对", "券商付费研报未接入", "结构化财务、估值和实盘规则未接齐", "当前复权快照不能用于无未来信息的历史回测"]}
 
@@ -205,6 +208,11 @@ def report(store, folder, packet, result, model_status):
 
 
 def run(config, *, kind="manual", job_key=None, use_model=True, collect_data=True):
+    if config.get('manual_stock_scope'):
+        from .manual_windows import request
+        scoped_store=Store(config['data_dir'])
+        try:return request(scoped_store,config,now(),observe_only=not use_model or not collect_data)
+        finally:scoped_store.close()
     store = Store(config["data_dir"])
     lock = (store.root / "run.lock").open("a+")
     try:

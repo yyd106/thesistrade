@@ -88,6 +88,9 @@ def register_global(store, config, plan_id, symbol, at, payload, *, historical=F
                 'trend_ok': payload.get('trend_ok') if payload.get('trend_ok') is not None else not any('趋势条件未成立' in b for b in blockers),
                 'model_status': payload.get('model_status'),
                 'holding_days': payload.get('holding_days')}
+    if payload.get('research_reuse'):
+        judgment['renewed'] = True
+        judgment['source_plan_id'] = payload['research_reuse'].get('source_plan_id')
     days = payload.get('holding_days') if analysis.get('stance') == 'LONG' else 5
     _insert(store, 'global:' + plan_id, 'global', symbol, plan_id, normalize_time(at), normalize_time(at)[:10],
             (payload.get('build') or {}).get('build_id'), int(days or 5), None, judgment,

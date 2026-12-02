@@ -103,6 +103,8 @@ def main():
     maint.add_argument('--list-publications', action='store_true', help='列出旧版本留下的 publication.json 副本')
     maint.add_argument('--remove-publications', action='store_true', help='删除旧 publication.json 副本（保留哈希清单）')
     maint.add_argument('--older-than-days', type=int, default=1)
+    maint.add_argument('--research-retention', choices=('plan', 'apply'),
+                       help='预演或执行一个批次的两周研究副本清理')
     bt = sub.add_parser('backtest', help='机械规则离线回测：fetch/run/fetch-global/run-global')
     bt.add_argument('action', choices=['fetch', 'run', 'fetch-global', 'run-global'])
     bt.add_argument('--universe', help='CSV: symbol,start,end（当时的成分股区间）')
@@ -215,8 +217,12 @@ def main():
                 else:
                     raise ValueError("仅支持PDF、TXT、Markdown；扫描PDF需先OCR")
                 from .observation import registry
-                allowed={x["symbol"] for x in config["watchlist"]}|{k for k,v in registry(store).items() if v.get("kind")=="STOCK" and v.get("category") in ("CN","US")}
-                if args.symbol not in allowed|{"MARKET"}:
+                from . import stock_scope
+                if stock_scope.enabled(config):
+                    allowed = stock_scope.a_share_symbols(store, config) | stock_scope.us_symbols(config)
+                else:
+                    allowed = {x["symbol"] for x in config["watchlist"]} | {k for k,v in registry(store).items() if v.get("kind")=="STOCK" and v.get("category") in ("CN","US")} | {"MARKET"}
+                if args.symbol not in allowed:
                     raise ValueError("证券不在自选股内")
                 path = store.raw(raw, file.suffix.lower())
                 doc_id, created = store.add_document(symbol=args.symbol, kind=args.kind, title=args.title, source="user_import",
@@ -329,6 +335,11 @@ def extended(args, config):
                     'due': expected['due'], 'not_yet_credited': [d for d in expected['due'] if not d['credited']], 'conflicts': expected['conflicts'],
                     'held': {s: {k: p.get(k, 0) for k in ('qty', 'cost_cents', 'dividend_cents')} for s, p in held.items()}}
         finally:store.close()
+    if command == 'maintenance' and getattr(args, 'research_retention', None):
+        from .research_retention import command as research_retention
+        if args.vacuum or args.remove_publications or args.list_publications:
+            raise ValueError('研究留存单独执行，每批只返回本次核对的结果。')
+        return research_retention(config, args.research_retention, now())
     if command in ('proposals', 'approvals', 'issues', 'guidance', 'maintenance', 'backtest'):
         store = Store(config['data_dir'])
         try:

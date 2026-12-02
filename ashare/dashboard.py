@@ -31,11 +31,14 @@ def status(config, *, overview=False, page_diagnostics=True):
             from .cloud_dashboard import status as cloud_status
             return cloud_status(store,config)
         from .investment_policy import enabled,seed,public
-        if enabled(config):seed(store,at)
+        from .stock_scope import enabled as manual_scope
+        from .manual_windows import TRADING_TIMES, REST_TIMES
+        manual = manual_scope(config)
+        if enabled(config) and not manual:seed(store,at)
         a=account(store,at)
         from .portfolio_risk import state as risk_state
         a['risk']=risk_state(store)
-        a['investment_policy']=public() if enabled(config) else None
+        a['investment_policy']=public(config) if enabled(config) else None
         plans=[]
         for item in company_targets(store,config,at):
             p=store.db.execute("SELECT p.*,s.snapshot_id,s.model_status,s.result_json FROM plans p JOIN studies s ON s.id=p.study_id WHERE p.symbol=? ORDER BY CASE WHEN p.status='ACTIVE' AND p.valid_until>? THEN 0 ELSE 1 END,p.activated_at DESC,p.rowid DESC LIMIT 1",(item['symbol'],now())).fetchone()
@@ -88,9 +91,11 @@ def status(config, *, overview=False, page_diagnostics=True):
         result = add_strategy_times(store,{'deployment_role':config.get('deployment_role','standalone'),'version':__version__,'at':at,'mode':config['mode'],'live_execution':False,'model_auth':'CHATGPT_SUBSCRIPTION',
             'scheduler_enabled':config['scheduler_enabled'],'calendar':CALENDAR_VERSION,
             'market_phase':phase(at),'quote_max_age_seconds':config['quote_max_age_seconds'],'schedule':{'collection':config['collection_times'],'slots':config['slot_times'],'review':config['review_time'],
-                                               'execution_mode':config['slot_execution_mode']},
-            'fixed_watchlist':config['watchlist'],'watchlist':plans,'observation':observation_view(store,at,config),'dynamic':dynamic_view(store,config,at,page_diagnostics=page_diagnostics),'account':a,'reviews':reviews,'followups':followup_view(store,at),
-            'industry':__import__('ashare.industry_presentation',fromlist=['current']).current(__import__('ashare.industry',fromlist=['view']).view(store,config,at),at),
+                                               'execution_mode':config['slot_execution_mode'], **({'manual_stock_scope':True,
+                                               'collection':list(TRADING_TIMES), 'rest_collection':list(REST_TIMES),
+                                               'manual_us_stocks':config.get('manual_us_stocks', [])} if manual else {})},
+            'fixed_watchlist':config['watchlist'],'watchlist':plans,'observation':observation_view(store,at,config),'dynamic':({'enabled':False,'items':[],'recent_news':[],'fills':[],'global':{'items':[]},'state':{},'balance':{}} if manual else dynamic_view(store,config,at,page_diagnostics=page_diagnostics)),'account':a,'reviews':reviews,'followups':followup_view(store,at),
+            'industry':({'enabled':False, 'members':[], 'hypotheses':[]} if manual else __import__('ashare.industry_presentation',fromlist=['current']).current(__import__('ashare.industry',fromlist=['view']).view(store,config,at),at)),
             'supervision':supervision_view(store),'withdrawals':withdrawal_status(store,config,at),
             'strategy_freshness':freshness_view(store,config,at) if page_diagnostics else None,
             'next_runs':next_runs(config,at),'portfolio':portfolio(store,config,a,at),
@@ -370,6 +375,11 @@ def make_handler(config_path,token,port):
                     symbol=body.get('symbol')
                     store=Store(cfg['data_dir'])
                     try:
+                        from . import manual_windows
+                        if cfg.get('manual_stock_scope') and kind in manual_windows.WINDOW_COMMANDS:
+                            result=manual_windows.request(store,cfg,now())
+                            self.send(202 if result.get('job_id') else 200,result)
+                            return
                         store.db.execute('BEGIN IMMEDIATE')
                         if kind=='repair':
                             if symbol not in {i['symbol'] for i in company_targets(store,cfg)}:raise ValueError('请选择当前研究对象')
@@ -428,7 +438,9 @@ def make_handler(config_path,token,port):
                     if cfg.get('deployment_role')=='cloud':raise auth.AuthError('交易配置由本地研究端管理',403)
                     raw=json.loads(Path(config_path).read_text())
                     for key in body:
-                        if key not in ('watchlist','scheduler_enabled','dynamic_enabled'):raise ValueError('此设置不支持网页修改')
+                        if key not in ('watchlist','manual_us_stocks','scheduler_enabled','dynamic_enabled'):raise ValueError('此设置不支持网页修改')
+                        if key=='dynamic_enabled' and cfg.get('manual_stock_scope') and body[key]:
+                            raise ValueError('手工股票模式已关闭动态发现')
                     raw.update(body)
                     from .settings import validate_settings
                     import re
@@ -442,7 +454,9 @@ def make_handler(config_path,token,port):
                         from .observation_pool import protected_assets
                         check_store=Store(cfg['data_dir'])
                         try:
-                            if len(set(symbols)|set(FIXED)|protected_assets(check_store))>MAX_ASSETS:raise ValueError('新列表加上固定资产及持仓/未完成委托超过40，请保留受保护持仓的名额。')
+                            from .stock_scope import us_symbols
+                            extra = us_symbols(raw) if raw.get('manual_stock_scope') else set(FIXED)
+                            if len(set(symbols)|extra|protected_assets(check_store))>MAX_ASSETS:raise ValueError('新名单及已有持仓、未完成委托超出40个名额。')
                         finally:check_store.close()
                     validate_settings(raw)
                     from .config_ops import apply, classify, request_change

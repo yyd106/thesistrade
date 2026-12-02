@@ -1,11 +1,11 @@
 """Durable, rule-based ownership of failures and blockers. Never changes trading gates."""
 import json
-import re
 from datetime import datetime,timedelta
 from .calendar import local,phase,trading_day
 from .storage import normalize_time,digest,json_write
 from .reporting import next_runs
-from .presentation import failure_help,failure_reason,SOURCE_NAMES
+from .presentation import failure_help,failure_reason,ocr_issue,SOURCE_NAMES
+from .attempts import attempt_outcome, subscription_issue
 from .recovery import recovery_status
 from .guidance import trade_guidance
 from .event_review import resolution as event_resolution
@@ -92,10 +92,12 @@ def build(store,config,at):
               'documents':documents or [],'run':run,'evidence':evidence or [],'escalation':None}
         if not config['scheduler_enabled'] and owner in ('SYSTEM','DISCLOSURE','MARKET'):
             item.update(owner='USER',owner_name='你',state='ACTION',state_name='需要处理',next_action_at=None,
-                next_action='先在设置中恢复自动运行，或手动执行对应更新。原计划：'+action,
-                trigger='你恢复自动运行或手动提交任务后继续')
+                next_action=('先在设置中恢复自动运行。原计划：' if config.get('manual_stock_scope') else '先在设置中恢复自动运行，或手动执行对应更新。原计划：')+action,
+                trigger='恢复自动调度后按固定时段继续' if config.get('manual_stock_scope') else '你恢复自动运行或手动提交任务后继续')
         items.append(item);return item
     def research_route(symbol):
+        if config.get('manual_stock_scope'):
+            return {'next_at':schedules.get('cycle'),'trigger':'按全名单固定研究时段处理，待对应股票本轮结果更新后核对','run':'cycle'}
         r=recoveries.get(symbol)
         if not r:return {'next_at':schedules.get('cycle'),'trigger':'下一次资料更新后复核','run':'cycle'}
         t=recovery_time(store,config,at,r['state']=='LIMIT_REACHED')
@@ -105,9 +107,10 @@ def build(store,config,at):
                 'run':'repair' if symbol in names and r['action'] else 'research'}
     def escalate(item,symbol):
         r=recoveries.get(symbol)
-        if r and r['action'] is None and re.search(r'登录|额度',r['why']) and item['owner']=='SYSTEM':
+        if (r and r['state']=='SUBSCRIPTION_REQUIRED' and item['key'].startswith('plan:')
+                and item['owner']=='SYSTEM' and item['run'] in ('research','repair','cycle')):
             item.update(owner='USER',owner_name='你',state='ACTION',state_name='需要处理',next_action_at=None,
-                next_action='先恢复订阅登录或等待额度恢复，再手动继续研究。',trigger='登录或额度恢复后继续；自动重复研究已暂停')
+                next_action='恢复订阅后在固定研究窗口复核。' if config.get('manual_stock_scope') else '先恢复订阅登录或等待额度恢复，再手动继续研究。',trigger='登录或额度恢复后继续；自动重复研究已暂停')
         elif r and r['state']=='LIMIT_REACHED' and item['owner']=='SYSTEM':
             item.update(state='ESCALATED',state_name='已转后续处理',
                 escalation=f"今日额外补齐已用 {r['automatic_attempts']}/{r['automatic_limit']} 次；原有定时研究仍继续。",
@@ -168,12 +171,17 @@ def build(store,config,at):
         SELECT id,row_number() OVER(PARTITION BY symbol,source,resource_key ORDER BY checked_at DESC,id DESC) rank
         FROM data_attempts WHERE checked_at<=?) latest ON latest.id=a.id WHERE latest.rank=1''',(at,)))
     for f in latest:
-        if f['status']=='OK' or f['status']=='PARTIAL' and f['source'] in ('financials','market_comparison'):continue
+        if attempt_outcome(f['source'],f['status'])!='FAILURE':continue
         symbol=f['symbol'];source=f['source'];help=failure_help(source,f['detail'],f['title'],f['resource_key'],config)
         route=research_route(symbol);owner='SYSTEM';state='AUTO';action=help['next_step'];text=f['detail']
-        if re.search(r'登录|认证|额度|quota|usage.?limit|rate.?limit|unauthorized',text,re.I):
-            owner='USER';state='ACTION';route={'next_at':None,'trigger':'恢复登录或订阅额度后手动重新研究','run':'research'}
-        elif re.search(r'OCR|扫描|文字不足',text,re.I):
+        ocr=ocr_issue(source,text)
+        if subscription_issue(source,text):
+            owner='USER';state='ACTION';route={'next_at':None,'trigger':'恢复登录或订阅额度后按固定研究时段复核' if config.get('manual_stock_scope') else '恢复登录或订阅额度后手动重新研究','run':'cycle' if config.get('manual_stock_scope') else 'research'}
+        elif ocr=='ENGINE':
+            owner='ENGINEERING';state='ACTION';route={'next_at':None,'trigger':'本机识别后端修复后，用原公告重新核验','run':None}
+        elif ocr=='TIMEOUT':
+            route={'next_at':schedules.get('cycle'),'trigger':'后续采集时重新识别同一公告并核对结果','run':'cycle'}
+        elif ocr=='DOCUMENT':
             owner='USER';state='ACTION';route={'next_at':None,'trigger':'补入可读取且允许处理的对应正文后重研','run':None}
         elif source in ('tencent_quotes','slot_events','cninfo_stock_catalog'):
             secs=config['quote_poll_seconds'] if source=='tencent_quotes' else config['announcement_poll_seconds']
@@ -188,13 +196,18 @@ def build(store,config,at):
             route={'next_at':schedules.get('cycle'),'trigger':'下一次定时采集；对应来源成功才清除此项','run':'collect'}
             action='在下次定时采集重新获取该来源；持续失败时核对下方原文或按网络错误排查，不因此暂停个股交易。'
         item=add('failure:'+symbol+':'+source+':'+f['resource_key'],symbol,
-            SOURCE_NAMES.get(source,'资料处理')+'失败'+(' · '+f['title'] if f['title'] else ''),failure_reason(text),
+            SOURCE_NAMES.get(source,'资料处理')+'失败'+(' · '+f['title'] if f['title'] else ''),failure_reason(text,source),
             owner=owner,state=state,action=action,done='同一股票、同一步骤、同一资料成功获取并处理',
             impact=help['trading_effect'],documents=[{'title':'来源原文','url':help['source_url']}] if help['source_url'] else [],evidence=['data_attempt:'+str(f['id'])],**route)
         escalate(item,symbol)
-        prior_ok=store.db.execute("SELECT max(checked_at) FROM data_attempts WHERE symbol=? AND source=? AND resource_key=? AND status='OK' AND checked_at<=?",(symbol,source,f['resource_key'],at)).fetchone()[0]
-        first=store.db.execute("SELECT min(checked_at) FROM data_attempts WHERE symbol=? AND source=? AND resource_key=? AND status!='OK' AND checked_at>=? AND checked_at<=?",(symbol,source,f['resource_key'],prior_ok or '0000',at)).fetchone()[0]
-        item['observed_at']=first or f['checked_at']
+        # Trace this failure back through consecutive failed receipts for the same source and item.
+        # A successful or skipped fallback is a boundary. It cannot be the first failed attempt.
+        item['observed_at']=f['checked_at']
+        for earlier in store.db.execute("""SELECT checked_at,status FROM data_attempts
+                WHERE symbol=? AND source=? AND resource_key=? AND checked_at<=?
+                ORDER BY checked_at DESC,id DESC""",(symbol,source,f['resource_key'],at)):
+            if attempt_outcome(source,earlier['status'])!='FAILURE':break
+            item['observed_at']=earlier['checked_at']
     # Recent terminal job states may fail before a stock-level attempt can be written.
     latest_jobs={};running_jobs={}
     for row in store.db.execute("SELECT j.*,i.payload_json FROM jobs j LEFT JOIN job_inputs i ON i.job_id=j.id WHERE j.scheduled_at<=? ORDER BY j.scheduled_at DESC,j.rowid DESC",(at,)):
@@ -263,7 +276,7 @@ def build(store,config,at):
                 impact='以最新盘面复核为准，不能据此补执行旧委托',evidence=[d['id']])
     if not config['scheduler_enabled']:
         add('service:paused','MARKET','自动运行已暂停','不会安排新的定时采集和研究。',owner='USER',state='ACTION',
-            action='在“自选股与自动运行”中开启自动运行；也可按需手动执行。',trigger='你开启自动运行后继续',done='自动运行设置已开启',impact='自动更新暂停，已有任务按原规则完成')
+            action='在设置中开启自动运行，恢复全名单固定研究时段。' if config.get('manual_stock_scope') else '在“自选股与自动运行”中开启自动运行；也可按需手动执行。',trigger='你开启自动运行后继续',done='自动运行设置已开启',impact='自动更新暂停，已有任务按原规则完成')
     if trading_day(local(at).date()) is None:
         add('service:calendar','MARKET','交易日历需要更新','当前年份尚无核验过的交易日历。',owner='ENGINEERING',state='ACTION',
             action='根据交易所当年休市通知更新日历并测试，再恢复盘面定时任务。',trigger='日历更新通过验证后继续',done='当前年份交易日期可明确判断',impact='交易Slot暂停，资料研究可继续')
@@ -287,7 +300,7 @@ def build(store,config,at):
 
 
 def reconcile(store,config,at):
-    at=normalize_time(at);items,attempts=build(store,config,at);seen=set()
+    at=normalize_time(at);items,_=build(store,config,at);seen=set()
     with store.db:
         for item in items:
             iid=digest(item['key'])[:24];seen.add(iid)
@@ -304,13 +317,18 @@ def reconcile(store,config,at):
             if row['id'] not in seen:store.db.execute("UPDATE followup_items SET status='CLEARED',resolved_at=? WHERE id=?",(at,row['id']))
         day=local(at).date().isoformat();start=normalize_time(day+'T00:00:00+08:00')
         failed={}
-        for r in store.db.execute("SELECT * FROM data_attempts WHERE status!='OK' AND checked_at>=? AND checked_at<=? ORDER BY id",(start,at)):
-            if r['status']=='PARTIAL' and r['source'] in ('financials','market_comparison'):continue
-            key=(r['symbol'],r['source'],r['resource_key']);failed[key]=dict(r)
-        latest_by_key={(r['symbol'],r['source'],r['resource_key']):r for r in attempts}
-        today_failures=[{'symbol':key[0],'title':SOURCE_NAMES.get(key[1],'资料处理')+(' · '+r['title'] if r['title'] else ''),
-            'last_failed_at':r['checked_at'],'recovered':latest_by_key[key]['status']=='OK',
-            'next_step':'对应资料处理成功，继续原有观察。' if latest_by_key[key]['status']=='OK' else '按统一处理清单中的责任方和下一步继续；未解决项跨日保留。'} for key,r in failed.items()]
+        for r in store.db.execute("""SELECT * FROM data_attempts WHERE checked_at>=? AND checked_at<=?
+                ORDER BY checked_at,id""",(start,at)):
+            key=(r['symbol'],r['source'],r['resource_key'])
+            outcome=attempt_outcome(r['source'],r['status'])
+            if outcome=='FAILURE':
+                failed[key]={'symbol':r['symbol'],'title':SOURCE_NAMES.get(r['source'],'资料处理')+(' · '+r['title'] if r['title'] else ''),
+                    'last_failed_at':r['checked_at'],'recovered':False,'next_step':'按当前处理清单跟进对应来源。'}
+            elif key in failed and outcome=='SUCCESS':
+                failed[key].update(recovered=True,next_step='对应资料处理成功，继续原有观察。')
+            elif key in failed and outcome=='NOT_ATTEMPTED' and not failed[key]['recovered']:
+                failed[key]['next_step']='后续轮次已采用其他备用行情；该来源本身尚未重新核验。'
+        today_failures=list(failed.values())
         today_jobs=[{'id':j['id'],'title':JOB_NAMES.get(j['kind'],'后台任务'),'at':j['finished_at'] or j['scheduled_at'],
             'next_step':'不会删除当时的失败记录；后续处理安排见当前清单。'} for j in store.db.execute('SELECT * FROM jobs WHERE coalesce(finished_at,scheduled_at)>=? AND coalesce(finished_at,scheduled_at)<=?',(start,at)) if job_failed(j)]
         open_items=[{**json.loads(r['payload_json']),'id':r['id'],'first_seen_at':r['first_seen_at'],'opened_at':r['opened_at'],'occurrences':r['occurrences']} for r in store.db.execute("SELECT * FROM followup_items WHERE status='OPEN'")]

@@ -1,4 +1,5 @@
 """Versioned portfolio decisions over existing research; never replaces native entry/risk gates."""
+from . import stock_scope
 from .universe import company_targets
 from .exposure import symbol_cap_pct, buy_blocker
 from .finance import ORIGINAL_CAPITAL_CENTS
@@ -101,6 +102,7 @@ def snapshot(store, config, at):
     cost_state = semantic_state(state(store)) if cost_active(store, config) else None
     a = account_inside_transaction(store, at) if store.db.in_transaction else account(store, at)
     candidates = []; equity = max(1, a['equity_cents'])
+    config = stock_scope.effective_config(store, config)
     selected = targets(store, config, at)
     names = {i['symbol']: i['name'] for i in company_targets(store,config,at)}
     from .universe import membership
@@ -109,6 +111,10 @@ def snapshot(store, config, at):
     def add(route, identity, symbol, name, position, row):
         from .research_only import contains
         if contains(store,config,symbol):return
+        entry_allowed = stock_scope.allows_entry(config, route, symbol)
+        if not entry_allowed and not position.get('qty'):return
+        if entry_allowed and route=='global':
+            entry_allowed = stock_scope.allows_entry(config, route, symbol, store)
         row = dict(row) if row else None
         p = json.loads(row['plan_json'] if route == 'dynamic' else row['payload_json']) if row else {}
         analysis = json.loads(row['analysis_json']) if row and route == 'dynamic' else p.get('analysis', {})
@@ -126,13 +132,14 @@ def snapshot(store, config, at):
             from .dynamic import eligibility
             blockers, _ = eligibility(store, config, row, at, execution=False)
             ready = ready and not blockers
+        if stock_scope.enabled(config) and p.get('scope_version')!=stock_scope.FEATURE:ready=False
         member=members.get(symbol)
         if config.get('industry_enabled'):
             ready=ready and bool(member and member['buy_eligible']) if symbol not in ('GOLD','SILVER','BTC','ETH') else ready
             if route=='dynamic' and symbol in names:ready=False
             if route=='watchlist' and p.get('research_membership_token')!=(member or {}).get('fingerprint'):ready=False
         extra_blocker = buy_blocker(store,config,at,p)
-        ready = ready and not extra_blocker
+        ready = ready and not extra_blocker and entry_allowed
         cap = min(symbol_cap_pct(store,config,at), p.get('max_stock_pct', 20) if route == 'watchlist' else p.get('max_position_pct', 5))*100
         key = route+':'+identity
         near_stop = False
@@ -360,6 +367,8 @@ def forced_reasons(store, config, at):
 
 
 def request(store, config, at, *, changed=False):
+    if config.get('manual_stock_scope'):
+        return None  # The coordinated research window publishes after both markets have finished.
     if config.get('deployment_role')=='cloud' or not enabled(config) or not config.get('scheduler_enabled'):
         return None
     if changed:
@@ -436,7 +445,7 @@ def publication_changes(packet, fresh):
     return changes
 
 
-def run(store, config, at=None, model_fn=None, clock=now):
+def run(store, config, at=None, model_fn=None, clock=now, *, window_key=None):
     if not enabled(config):
         return {'status':'DISABLED'}
     from .model import run_json
@@ -445,7 +454,13 @@ def run(store, config, at=None, model_fn=None, clock=now):
     with store.db:
         store.db.execute('INSERT INTO portfolio_runs VALUES(?,?,?,?,?,?)',(rid,at,None,'RUNNING',None,'{}'))
     try:
+        window = None
+        if window_key is not None and stock_scope.enabled(config):
+            from .manual_windows import checkpoint
+            state = checkpoint(store, window_key)
+            window = {'key': window_key, 'a_priority': state.get('a_priority') is True}
         packet = snapshot(store,config,at)
+        stock_scope.apply_window(packet, window)
         json_write(folder/'input.json',packet)
         prompt = PROMPT+'\n<UNTRUSTED_INPUT>'+encoded(packet)+'</UNTRUSTED_INPUT>'
         if len(prompt)>100000:
@@ -464,6 +479,7 @@ def run(store, config, at=None, model_fn=None, clock=now):
         from . import portfolio_history
         portfolio_history.ensure(store)
         fresh = snapshot(store,config,completed)
+        stock_scope.apply_window(fresh, window)
         changes = publication_changes(packet, fresh)
         if changes:
             raise ValueError('分析期间研究、持仓或挂单变化，等待重新判断：' + ','.join(changes)[:200])
@@ -519,6 +535,7 @@ def run(store, config, at=None, model_fn=None, clock=now):
         payload = {**result,'as_of':at,'input_guard':packet['guard'], 'account':packet['account'],
                    'initial_cents':packet['initial_cents'],
                    'decisions':[{**candidates[d['key']],**d} for d in result['decisions']],**identity}
+        if window is not None:payload['manual_window'] = window
         payload['publication_audit'] = publication_audit(packet,fresh,model_choices,result,completed,observed_hits=observed_hits)
         portfolio_history.freeze(store,payload['decisions'],rid)
         from .cloud_runtime import value
@@ -529,6 +546,9 @@ def run(store, config, at=None, model_fn=None, clock=now):
         register_portfolio(store,config,rid,completed,payload)
         cancelled = cancel_incompatible_buys(store,config,completed,rid) if config.get('deployment_role')!='research' else 0
         store.db.execute("UPDATE portfolio_runs SET finished_at=?,status='SUCCEEDED',payload_json=? WHERE id=?",(completed,encoded({'cancelled_orders':cancelled}),rid))
+        if window_key is not None:
+            from .manual_windows import bind_decision
+            bind_decision(store,window_key,rid,payload['decisions'],completed)
         store.db.execute("DELETE FROM service_state WHERE key='portfolio_dirty'")
         store.db.execute("DELETE FROM service_state WHERE key='portfolio_forced_reasons'")
         store.db.commit()
@@ -565,6 +585,8 @@ def decision(store, config, route, identity, at):
         return None
     from .research_only import contains
     if contains(store,config,d['symbol']):return None
+    config = stock_scope.effective_config(store, config)
+    if d['action']=='ALLOW' and not stock_scope.allows_entry(config, route, d['symbol'], store):return None
     if config.get('industry_enabled') and d['action']=='ALLOW':
         from .universe import membership
         member=next((m for m in membership(store,config,at) if m['symbol']==d['symbol']),None)
@@ -589,6 +611,7 @@ def decision(store, config, route, identity, at):
 def candidate_sources(store, config, at):
     """Current research source row for every candidate the portfolio layer would consider."""
     from .global_market import targets
+    config = stock_scope.effective_config(store, config)
     result = {}
     held = {r[0] for r in store.db.execute('SELECT DISTINCT symbol FROM paper_lots WHERE qty>0')}
     for symbol in sorted({i['symbol'] for i in company_targets(store,config,at)} | held):
@@ -597,12 +620,13 @@ def candidate_sources(store, config, at):
     seen = set()
     # Same selection as snapshot(): every held case, and the newest unheld case per symbol.
     for row in store.db.execute("SELECT * FROM dynamic_cases WHERE (status IN ('READY','RESEARCH') AND created_at<=? AND expires_at>?) OR id IN (SELECT case_id FROM dynamic_lots WHERE qty>0) ORDER BY created_at DESC,id", (at, at)).fetchall():
-        if row['symbol'] in seen and not case_position(store, row['id'], at)['qty']:
+        if (row['symbol'] in seen or stock_scope.enabled(config)) and not case_position(store, row['id'], at)['qty']:
             continue
         seen.add(row['symbol'])
         result['dynamic:'+row['id']] = row
     held_global = {r[0] for r in store.db.execute('SELECT symbol FROM global_lots WHERE qty>0')}
     for symbol in sorted(set(targets(store, config, at)) | held_global):
+        if not stock_scope.allows_entry(config, 'global', symbol) and symbol not in held_global:continue
         result['global:'+symbol] = source(store, 'global', symbol)
     return result
 
@@ -677,6 +701,11 @@ def order_key(o):
 def buy_budget(store, config, route, identity, at, a, exclude_order=None):
     from .cloud_runtime import execution_allowed
     execution_allowed(store,config,at,'BUY')
+    config = stock_scope.effective_config(store, config)
+    if route=='watchlist' and stock_scope.a_entry_window_missing(store, config, at):
+        raise ValueError('A_SHARE_WINDOW_PENDING')
+    if route=='global' and stock_scope.us_entry_paused(store, config, identity):
+        raise ValueError('晨间A股优先发布，美股暂不新增买入')
     if not enabled(config):
         return a['available_cents'] if exclude_order is None else a['cash_cents']
     d = decision(store,config,route,identity,at)

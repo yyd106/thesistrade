@@ -13,6 +13,7 @@ from .pipeline import load_config
 from .storage import Store,now,normalize_time
 from .workflow import execute
 from .cloud_protocol import role
+from . import manual_windows
 from .connectivity import NEEDS_NETWORK,PAUSE_SECONDS,Offline,log_interval,offline_since
 
 
@@ -57,14 +58,14 @@ def schedule_due(store,config,at):
         current=local(at);times=[]
         for offset in (0,1):
             day=current-timedelta(days=offset)
-            for hhmm in config['collection_times']:
+            for hhmm in (manual_windows.times(day.date()) if config.get('manual_stock_scope') else config['collection_times']):
                 h,m=map(int,hhmm.split(':'));candidate=day.replace(hour=h,minute=m,second=0,microsecond=0)
                 if candidate<=current:times.append(candidate)
         previous=normalize_time((max(times)-timedelta(seconds=1)).isoformat())
     start=local(previous).date();finish=local(at).date()
     cursor=start;items=[]
     while cursor<=finish:
-        for kind,times in (('cycle',config['collection_times']),('review',[config['review_time']]),
+        for kind,times in (('cycle',manual_windows.times(cursor) if config.get('manual_stock_scope') else config['collection_times']),('review',[config['review_time']]),
             ('slot',config['slot_times'] if trading_day(cursor) is True else []),
             # Daily model-free checks also cover the global route on A-share holidays.
             ('evaluate',[config['evaluation_time']] if config.get('evaluation_enabled',True) else []),
@@ -82,13 +83,21 @@ def schedule_due(store,config,at):
         delay=(datetime.fromisoformat(at)-datetime.fromisoformat(stamp)).total_seconds()
         status='MISSED' if kind=='slot' and delay>=config['slot_deadline_seconds'] else 'PENDING'
         if kind=='cycle' and stamp!=latest_cycle:status='SKIPPED_CATCHUP'
-        enqueue(store,kind,stamp,kind+':'+stamp,status)
+        jid=kind+':'+stamp
+        if kind=='cycle' and config.get('manual_stock_scope'):
+            jid=manual_windows.PREFIX+stamp
+            if not manual_windows.can_start(stamp,at):status='MISSED'
+        enqueue(store,kind,stamp,jid,status)
+        if jid.startswith(manual_windows.PREFIX) and status in ('MISSED','SKIPPED_CATCHUP'):
+            with store.db:
+                store.db.execute('UPDATE jobs SET finished_at=? WHERE id=? AND status=? AND finished_at IS NULL',
+                                 (at,jid,status))
         if kind=='slot' and status=='MISSED':
             from .storage import digest
             with store.db:store.db.execute("INSERT OR IGNORE INTO slots VALUES(?,?,?,?,?,?,?)",
                 (digest('slot:'+stamp)[:24],stamp,at,at,'MISSED','{}','NOT_RUN'))
     from .investment_policy import enabled
-    if enabled(config) and latest_cycle and role(config)!='cloud':
+    if enabled(config) and latest_cycle and role(config)!='cloud' and not config.get('manual_stock_scope'):
         enqueue(store,'global_research',latest_cycle,'global_research:'+latest_cycle)
         with store.db:store.db.execute("UPDATE jobs SET status='SKIPPED_CATCHUP',finished_at=? WHERE kind='global_research' AND status='PENDING' AND scheduled_at<?",(at,latest_cycle))
     # A long study may span several ticks. Keep only the newest pending
@@ -107,7 +116,7 @@ def schedule_due(store,config,at):
 def schedule_dynamic_due(store,config,at):
     from .dynamic import window
     at=normalize_time(at)
-    if config.get('dynamic_enabled',False) and role(config)!='cloud':
+    if config.get('dynamic_enabled',False) and role(config)!='cloud' and not config.get('manual_stock_scope'):
         start,end=window(at)
         enqueue(store,'dynamic_cycle',end,'dynamic_cycle:'+end)
         with store.db:
@@ -144,6 +153,10 @@ def schedule_reconnected(store,config,at):
     from .calendar import review_window
     stamp=value(store,'reconnect_pending')
     if not stamp:return
+    if config.get('manual_stock_scope'):
+        # The durable window is retried by identity; reconnect must not create a new research batch.
+        with store.db:put(store,'reconnect_pending',None)
+        return
     current=local(at);candidates=[]
     for offset in (0,1):
         for hhmm in config['collection_times']:
@@ -202,6 +215,8 @@ class Scheduler:
                 store.db.execute("UPDATE slots SET status='INTERRUPTED',finished_at=? WHERE status='RUNNING'",(now(),))
             # Research and reviews are repeatable with a fresh job/snapshot. Never replay a trading job.
             for r in store.db.execute("SELECT * FROM jobs WHERE status='INTERRUPTED' AND kind IN ('cycle','research','review','dynamic_cycle','global_research','portfolio_strategy')").fetchall():
+                if r['id'].startswith(manual_windows.PREFIX) or (config.get('manual_stock_scope') and r['kind']!='review'):
+                    continue
                 recovery='recover:'+r['id']
                 enqueue(store,r['kind'],r['scheduled_at'],recovery)
             if role(config)!='cloud':
@@ -218,12 +233,18 @@ class Scheduler:
                 row=store.db.execute('SELECT payload_json FROM job_inputs WHERE job_id=?',(job['id'],)).fetchone()
                 payload=json.loads(row[0]) if row else {}
             finally:store.close()
-            result=execute(config,job['kind'],key=job['id'] if job['kind'] in ('cycle','collect') else None,
-                symbol=payload.get('symbol'),
-                scheduled_at=job['scheduled_at'] if job['kind'] in ('slot','dynamic_slot') else None,
-                end=job['scheduled_at'] if job['kind'] in ('review','dynamic_cycle','digest') else None)
+            manual_job = job['id'].startswith(manual_windows.PREFIX)
+            if manual_job and not (config.get('manual_stock_scope') and config['scheduler_enabled']):
+                result = {'status':'DEFERRED','reason':'WINDOW_DISABLED'}
+            else:
+                result=execute(config,job['kind'],key=job['id'] if job['kind'] in ('cycle','collect') else None,
+                    symbol=payload.get('symbol'),
+                    scheduled_at=job['scheduled_at'] if job['kind'] in ('slot','dynamic_slot') or manual_job else None,
+                    end=job['scheduled_at'] if job['kind'] in ('review','dynamic_cycle','digest','weekly_report') else None)
             failed=result.get('status')=='DEFERRED' if isinstance(result,dict) else any(r.get('status')=='DEFERRED' for r in result) if isinstance(result,list) else False
             state='DEFERRED' if failed else 'DONE';error=None
+            if job['id'].startswith(manual_windows.PREFIX) and result.get('status')=='PARTIAL':
+                state='PARTIAL'
             if job['kind']=='slot' and isinstance(result,dict):
                 # No per-minute HOLD or rejected-attempt history in job payloads.
                 result={**result,'decisions':[d for d in result.get('decisions',[]) if d['status']=='SUBMITTED']}
@@ -315,6 +336,9 @@ class Scheduler:
         config=load_config(self.config_path);store=Store(config['data_dir'])
         self.poll_seconds=config['scheduler_poll_seconds']
         try:
+            if role(config)=='cloud':
+                from .stock_scope import effective_config
+                config=effective_config(store,config)
             stamp=now()
             self.collect_workers(store,stamp)
             offline=None
@@ -347,18 +371,20 @@ class Scheduler:
                 fence(store,config,stamp)
             from .investment_policy import enabled,seed
             if enabled(config):
-                seed(store,stamp)
+                if not config.get('manual_stock_scope'):seed(store,stamp)
                 if config['scheduler_enabled'] and role(config)!='research':
                     minute=normalize_time(datetime.fromisoformat(stamp).replace(second=0,microsecond=0).isoformat())
                     enqueue(store,'global_slot',minute,'global_slot:'+minute)
                     with store.db:store.db.execute("UPDATE jobs SET status='MISSED',finished_at=? WHERE kind='global_slot' AND status='PENDING' AND scheduled_at<?",(stamp,minute))
+            if config.get('manual_stock_scope') and role(config)!='cloud':
+                manual_windows.recover_pending(store,stamp,scheduler_enabled=config['scheduler_enabled'])
             if config['scheduler_enabled']:
                 schedule_due(store,config,stamp)
                 schedule_dynamic_due(store,config,stamp)
                 schedule_reconnected(store,config,stamp)
             from .recovery import enqueue_recovery
             if role(config)!='cloud':
-                enqueue_recovery(store,config,stamp)
+                if not config.get('manual_stock_scope'):enqueue_recovery(store,config,stamp)
                 schedule_review_retry(store,config,stamp)
             from .portfolio_strategy import request
             if role(config)!='cloud':request(store,config,stamp)
@@ -376,6 +402,9 @@ class Scheduler:
             self.start_waiting_portfolio(store, config, stamp, active_kinds, offline)
             for row in store.db.execute("SELECT * FROM jobs WHERE status='PENDING' AND kind NOT IN ('dynamic_cycle','dynamic_slot','global_research','global_slot','portfolio_strategy') ORDER BY CASE kind WHEN 'slot' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,scheduled_at LIMIT 40").fetchall():
                 if len(self.futures)>=3:break
+                if row['id'].startswith(manual_windows.PREFIX) and (not config.get('manual_stock_scope')
+                        or not config['scheduler_enabled'] or not manual_windows.can_start(row['scheduled_at'],stamp)):
+                    continue
                 if row['kind'] in active_kinds:continue
                 if offline and row['kind'] in NEEDS_NETWORK:continue
                 if role(config)=='research' and 'portfolio_strategy' in active_kinds and row['kind'] in PORTFOLIO_BLOCKERS:continue
@@ -463,7 +492,7 @@ class Scheduler:
             except Exception as exc:
                 with store.db:store.db.execute("INSERT OR REPLACE INTO service_state VALUES('supervision_worker_error',?)",(str(exc)[:200],))
             self.supervision_future=None
-        if offline or not config['scheduler_enabled'] or not config.get('supervision_enabled',True) or not config['model_enabled']:
+        if config.get('manual_stock_scope') or offline or not config['scheduler_enabled'] or not config.get('supervision_enabled',True) or not config['model_enabled']:
             self.supervision_cancel.set();return
         if self.last_supervision_scan is None or time.monotonic()-self.last_supervision_scan>=60:
             try:supervision.discover(store,config,stamp)
@@ -531,7 +560,7 @@ class Scheduler:
                 self.experiment_scan_ok=False
                 with store.db:store.db.execute("INSERT OR REPLACE INTO service_state VALUES('experiment_worker_error',?)",(type(exc).__name__,))
             self.last_experiment_scan=time.monotonic()
-        if not self.experiment_scan_ok or offline or not config['scheduler_enabled'] or not config.get('model_enabled') or supervision.busy(store):
+        if config.get('manual_stock_scope') or not self.experiment_scan_ok or offline or not config['scheduler_enabled'] or not config.get('model_enabled') or supervision.busy(store):
             self.experiment_cancel.set();return
         if self.supervision_future is not None or (config.get('supervision_enabled',True) and supervision.next_pending(store,stamp)):
             self.experiment_cancel.set();return

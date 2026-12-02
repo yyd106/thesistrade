@@ -107,6 +107,7 @@ def ingest(store,rows,seen,raw_path):
  return added
 
 def collect(store,start,end,at,fetch_fn=fetch,config=None):
+ if (config or {}).get('manual_stock_scope'):return {'added':0,'status':'DISABLED','failures':[]}
  from . import news_polling
  counts={};failures=[];coverage={};added=0
  # Revisit the complete rolling discovery horizon; deduplication keeps this

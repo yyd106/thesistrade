@@ -34,6 +34,10 @@ def execution_fixture(status='RUNNING'):
 
 class ProposalExperimentTests(unittest.TestCase):
     def setUp(self):
+        # Seed the historical multi-route designs exercised by these evidence/lifecycle tests.
+        supported = patch('ashare.experiment_runner.design_blocker', return_value=None)
+        supported.start()
+        self.addCleanup(supported.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(self.tmp.name)
 

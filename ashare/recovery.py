@@ -1,18 +1,20 @@
 """Bounded per-stock recovery planning. No permission or trading gate is overridden."""
 from .universe import company_targets
 import json
-import re
+from .attempts import subscription_issue
 from datetime import datetime
 from .calendar import local
 
 
 def recovery_need(store,config,symbol,at):
-    last=store.db.execute('SELECT model_status FROM studies WHERE symbol=? ORDER BY created_at DESC,rowid DESC LIMIT 1',(symbol,)).fetchone()
+    last=store.db.execute('SELECT model_status,id,created_at FROM studies WHERE symbol=? AND created_at<=? ORDER BY created_at DESC,rowid DESC LIMIT 1',(symbol,at)).fetchone()
     if last and last[0]=='DEFERRED':
-        failure=store.db.execute("SELECT detail FROM data_attempts WHERE symbol=? AND source='research_analysis' ORDER BY id DESC LIMIT 1",(symbol,)).fetchone()
-        if failure and re.search(r'登录|认证|额度|quota|rate.?limit|usage.?limit|unauthorized',failure[0],re.I):
-            return {'action':None,'why':'需先恢复订阅登录或等待额度恢复，自动重试已暂停'}
-    plan=store.db.execute("SELECT * FROM plans WHERE symbol=? AND status='ACTIVE' ORDER BY activated_at DESC LIMIT 1",(symbol,)).fetchone()
+        failure=store.db.execute("""SELECT status,detail FROM data_attempts WHERE symbol=? AND source='research_analysis'
+            AND checked_at<=? AND (run_id=? OR (run_id IS NULL AND checked_at=?))
+            ORDER BY checked_at DESC,id DESC LIMIT 1""",(symbol,at,last['id'],last['created_at'])).fetchone()
+        if failure and failure['status']=='FAILED' and subscription_issue('research_analysis',failure['detail']):
+            return {'action':None,'state':'SUBSCRIPTION_REQUIRED','why':'需先恢复订阅登录或等待额度恢复，自动重试已暂停'}
+    plan=store.db.execute("SELECT * FROM plans WHERE symbol=? AND status='ACTIVE' AND activated_at<=? ORDER BY activated_at DESC,rowid DESC LIMIT 1",(symbol,at)).fetchone()
     if not plan:
         return {'action':'collect' if not last else 'research','why':'缺少有效研究'}
     payload=json.loads(plan['payload_json']);codes=payload.get('research_gaps',[]) if payload.get('kind')=='RESEARCH_ONLY' else payload.get('blockers',[])
@@ -37,7 +39,9 @@ def recovery_need(store,config,symbol,at):
     if unreviewed_events(store,dict(plan),at,config):return {'action':'collect','why':'有新的重要资料，需补取正文并重新研究'}
     if last and last[0]=='DEFERRED':return {'action':'research','why':'上次研究未完成'}
     if plan['valid_until']<=at:return {'action':'collect','why':'旧研究已过期，需更新资料和计划'}
-    return {'action':None,'why':'等待价格变化、事件核验或新的实质证据；不重复消耗研究额度'}
+    if 'LOCAL_ONLY_DOCUMENTS_UNREVIEWED' in codes:
+        return {'action':None,'state':'NEEDS_INPUT','why':'关键资料仅限本地使用，需要核对该文件的处理许可。'}
+    return {'action':None,'state':'WAITING_CONDITIONS','why':'本轮无需额外补取资料。等待价格变化、事件核验或新的实质证据。'}
 
 
 def recovery_status(store,config,symbol,at):
@@ -45,13 +49,16 @@ def recovery_status(store,config,symbol,at):
     rows=list(store.db.execute("SELECT j.id,j.status,j.scheduled_at,j.finished_at FROM jobs j JOIN job_inputs i ON i.job_id=j.id WHERE j.kind='repair' AND json_extract(i.payload_json,'$.symbol')=? ORDER BY j.scheduled_at DESC",(symbol,)))
     day=local(at).date();auto=[r for r in rows if r['id'].startswith('repair:') and local(r['scheduled_at']).date()==day]
     active=next((r for r in rows if r['status'] in ('PENDING','RUNNING')),None)
-    exhausted=len(auto)>=config['recovery_daily_limit']
-    state='RUNNING' if active else 'NEEDS_INPUT' if not need['action'] else 'LIMIT_REACHED' if exhausted else 'PENDING'
+    fixed_windows=bool(config.get('manual_stock_scope'))
+    exhausted=not fixed_windows and len(auto)>=config['recovery_daily_limit']
+    state='RUNNING' if active else need['state'] if not need['action'] else 'LIMIT_REACHED' if exhausted else 'PENDING'
     return {**need,'state':state,'automatic_attempts':len(auto),'automatic_limit':config['recovery_daily_limit'],
-        'job_id':active['id'] if active else None,'automatic_enabled':config['scheduler_enabled'],
+        'job_id':active['id'] if active else None,'automatic_enabled':config['scheduler_enabled'] and not fixed_windows,'fixed_windows':fixed_windows,
         'research_attempts':config['research_attempts'],
         'next_step':('正在处理，结果会更新此股票的研究和失败项。' if active else
            '今天的额外补齐次数已用完，已转入首页“待办与卡点”的后续处理方案；定时研究继续，未解决项跨日保留。' if exhausted and need['action'] else
+           '系统按固定时段研究整份名单。窗口内可加入已有任务或启动当期任务，窗口外可查看下次时间。' if need['action'] and fixed_windows and config['scheduler_enabled'] else
+           '自动调度已暂停。恢复后，系统按固定研究时段处理整份名单。' if need['action'] and fixed_windows else
            '等待后台检查，或点击本股票的“补齐资料并重研”。' if need['action'] and config['scheduler_enabled'] else
            '自动运行已暂停，可手动补齐资料并重研。' if need['action'] else need['why'])}
 

@@ -118,10 +118,11 @@ def analyze(store, at):
 def candidate_specs(report, rows):
     """Small explicit catalog of single-factor hypotheses, never arbitrary code generation."""
     candidates = []
+    by_id = {r['id']: r for r in rows}
     for c in report['cohorts']:
         if c['provenance'] != 'LIVE' or c['build_id'] == 'UNKNOWN':
             continue
-        selected = [r for r in rows if r['id'] in set(c['evidence_ids'])]
+        selected = [by_id[identity] for identity in c['evidence_ids'] if identity in by_id]
         if c['route'] != 'portfolio':
             candidates.append((any(r['contract']['business_test']['status'] == 'UNSTRUCTURED' for r in selected),
                 c, 'EXPLICIT_INVALIDATION', '补充可核验的反证条件',
@@ -179,7 +180,25 @@ def design(candidate, at):
                      'PURGE_UNMATURED_LABELS', 'KEEP_ALL_FAILURES', 'NO_PRODUCTION_PROMOTION']}
 
 
-def propose(store, report, rows, at):
+def classify_candidates(report, rows, at, current_build):
+    from .experiment_runner import design_blocker
+    eligible, observations = {}, []
+    for candidate in candidate_specs(report, rows):
+        spec = design(candidate, at)
+        reason = design_blocker(spec, current_build)
+        if reason:
+            scope = candidate['cohort']
+            observations.append({
+                'key': candidate['key'], 'route': scope['route'], 'build_id': scope['build_id'],
+                'environment': scope['environment'], 'title': candidate['title'], 'status': 'OBSERVATION_ONLY',
+                'reason': reason, 'evidence_ids': candidate['evidence_ids']})
+        else:
+            eligible[candidate['key']] = candidate
+    return eligible, observations
+
+
+def propose(store, report, rows, at, *, eligible=None):
+    from .experiment_runner import design_blocker
     from .governance import draft_proposal
     from .experiments import register
     from .proposal_evidence import LINK_VERSION, evidence_identity, evidence_link
@@ -189,10 +208,16 @@ def propose(store, report, rows, at):
     # Serialize budget and dedupe with other local workers.
     store.db.execute('BEGIN IMMEDIATE')
     try:
-        used = store.db.execute("SELECT count(*) FROM strategy_proposals WHERE source='selfcheck' AND json_extract(payload_json,'$.generation_week')=?", (week,)).fetchone()[0]
+        # Historical observation-only designs do not consume a slot for a runnable design.
+        prior = store.db.execute("SELECT d.spec_json FROM strategy_proposals p JOIN experiment_designs d "
+                                 "ON d.proposal_id=p.id WHERE p.source='selfcheck' "
+                                 "AND json_extract(p.payload_json,'$.generation_week')=?", (week,))
+        used = sum(1 for r in prior if not design_blocker(json.loads(r[0])))
         existing = {r['dedupe_key']: dict(r) for r in store.db.execute(
             "SELECT * FROM strategy_proposals WHERE source='selfcheck' AND dedupe_key LIKE 'selfcheck:%'")}
-        candidates = {c['key']: c for c in candidate_specs(report, rows)}
+        if eligible is None:
+            eligible, _ = classify_candidates(report, rows, at, report.get('candidate_baseline_build'))
+        candidates = dict(eligible)
         if report.get('method') == 'selfcheck-v2':
             # Refresh existing hypotheses independently of generation triggers,
             # including a scope that sampling has removed entirely this time.
@@ -271,6 +296,11 @@ def markdown(report):
     for c in report['cohorts']:
         s = c['excess']
         lines.append(f"| {c['route']} | {c['build_id']} | {c['environment']} | {c['horizon_days']} | {c['stance']} | {c['provenance']} | {s.get('n', 0)}/{s.get('time_clusters', 0)} | {s.get('mean_bps', '—')} |")
+    if report.get('candidate_observations'):
+        lines += ['', '## 仅观察的改进假设', '']
+        for item in report['candidate_observations']:
+            lines.append(f"- {item['route']} / {item['build_id']} / {item['environment']}，{item['title']}。"
+                         f"{item['reason']}。证据 {len(item['evidence_ids'])} 项，编号见同名 JSON。")
     lines += ['', '## 分层诊断', ''] + [f'- {k}：{v}' for k, v in report['layers'].items()]
     execution = report['execution']
     lines += ['', f"执行核验：{execution['status']}；复盘：{execution.get('review_id', '无')}。"]
@@ -286,6 +316,10 @@ def run(store, config, at=None, *, generate=False):
     at = normalize_time(at or now())
     backfill(store, config, at)
     content, rows = analyze(store, at)
+    from .build import info
+    content['candidate_baseline_build'] = info(config, store)['build_id']
+    eligible, observations = classify_candidates(content, rows, at, content['candidate_baseline_build'])
+    content['candidate_observations'] = observations
     fingerprint = digest(encode(content))
     identity = 'SC-' + fingerprint[:20]
     with store.db:
@@ -296,9 +330,10 @@ def run(store, config, at=None, *, generate=False):
     # Regenerating from frozen DB payload repairs an interrupted file write.
     json_write(folder / (identity + '.json'), report)
     (folder / (identity + '.md')).write_text(markdown(report), encoding='utf-8')
-    candidates = propose(store, report, rows, at) if generate else None
+    candidates = propose(store, report, rows, at, eligible=eligible) if generate else None
     summary = {'status': 'SUCCEEDED', 'id': identity, 'at': at, 'report': str((folder / (identity + '.md')).relative_to(store.root)),
-               'counts': report['counts'], 'gaps': report['gaps'], 'candidates': candidates}
+               'counts': report['counts'], 'gaps': report['gaps'], 'candidates': candidates,
+               'observation_only_count': len(observations)}
     with store.db:
         store.db.execute("INSERT OR REPLACE INTO service_state VALUES('selfcheck_last',?)", (encode(summary),))
     return summary

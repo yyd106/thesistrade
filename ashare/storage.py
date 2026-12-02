@@ -172,7 +172,7 @@ class Store:
                     ordinal += 1
         return doc_id, True
 
-    def search(self, query, as_of, symbol=None, limit=10, cloud_only=False):
+    def search(self, query, as_of, symbol=None, limit=10, cloud_only=False, *, issuer_filings=False):
         tokens = list(dict.fromkeys(tokenize(query).split()))[:32]
         if not tokens:
             return []
@@ -187,12 +187,23 @@ class Store:
              WHERE newer.family_id=m.family_id AND newer.ready_at<=? AND nd.available_at<=?
              AND (newer.ready_at>m.ready_at OR (newer.ready_at=m.ready_at AND nd.rowid>d.rowid)))"""
         args = [match] + [normalize_time(as_of)] * 4
-        if symbol:
+        if issuer_filings:
+            if not symbol:raise ValueError('公司披露检索需要证券代码')
+            sql += " AND d.symbol=? AND d.kind='company_report' AND d.source='SEC'"
+            args.append(symbol)
+        elif symbol:
             sql += " AND d.symbol IN (?, 'MARKET')"
             args.append(symbol)
         if cloud_only:
             sql += " AND d.cloud_allowed=1"
-        sql += " ORDER BY rank,d.available_at DESC,c.id LIMIT ?"
+        if issuer_filings:
+            # Score the matched issuer's filing excerpts against fixed terms. Global
+            # BM25 statistics change when unrelated issuers add or remove documents.
+            coverage = ' + '.join('(instr(lower(c.text),?)>0)' for _ in tokens)
+            sql += ' ORDER BY (' + coverage + ') DESC,d.published_at DESC,c.id LIMIT ?'
+            args.extend(tokens)
+        else:
+            sql += " ORDER BY rank,d.available_at DESC,c.id LIMIT ?"
         args.append(limit)
         return [dict(r) for r in self.db.execute(sql, args)]
 

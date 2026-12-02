@@ -106,6 +106,11 @@ CREATE TABLE IF NOT EXISTS followup_days(
 CREATE TABLE IF NOT EXISTS data_attempts(
  id INTEGER PRIMARY KEY, source TEXT NOT NULL, symbol TEXT NOT NULL, resource_key TEXT NOT NULL,
  title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, checked_at TEXT NOT NULL, run_id TEXT);
+CREATE INDEX IF NOT EXISTS data_attempt_checked ON data_attempts(checked_at);
+CREATE INDEX IF NOT EXISTS jobs_waiting_kind ON jobs(kind,scheduled_at) WHERE status='PENDING';
+CREATE INDEX IF NOT EXISTS research_job_finished ON jobs(finished_at) WHERE kind IN ('cycle','repair','research');
+CREATE INDEX IF NOT EXISTS review_window_end ON reviews(window_end);
+CREATE INDEX IF NOT EXISTS plan_event_at ON plan_events(at);
 CREATE INDEX IF NOT EXISTS data_attempt_lookup ON data_attempts(symbol,source,resource_key,id);
 CREATE INDEX IF NOT EXISTS data_attempt_time_lookup ON data_attempts(symbol,source,resource_key,checked_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS learned_chunks(

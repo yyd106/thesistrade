@@ -1,6 +1,7 @@
 """Current paper-account presentation. Never infer trades from model decisions."""
 from datetime import timedelta
 from .calendar import local, trading_day
+from .manual_windows import times as research_times
 from .storage import normalize_time
 
 
@@ -13,7 +14,7 @@ def next_runs(config, at):
     for offset in range(15):
         day = current + timedelta(days=offset)
         for kind, times in (
-            ('cycle', config['collection_times']),
+            ('cycle', research_times(day.date()) if config.get('manual_stock_scope') else config['collection_times']),
             ('review', [config['review_time']]),
             ('slot', config['slot_times'] if trading_day(day.date()) is True else []),
         ):

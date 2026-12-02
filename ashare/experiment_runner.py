@@ -99,6 +99,22 @@ def prepare(store, config, at=None):
     return {'proposal_id': pid, 'id': identity, 'status': 'DESIGNED'}
 
 
+def design_blocker(spec, current_build=None):
+    """Static support for a validated frozen design. Start separately checks authorization and baseline."""
+    from .experiment_measurement import CANDIDATE_INSTRUCTION
+    if (spec['route'], spec['change']['id'], spec['primary_metric']) != ('watchlist', CHANGE_ID, METRIC):
+        return '首期只支持自选股结构化失效条件及可检验结构指标'
+    if spec['change']['text'] != CANDIDATE_INSTRUCTION or spec['environment'] != 'ALL':
+        return '候选实现与冻结设计不一致，请登记明确的新设计'
+    if spec['enrollment']['windows'] != 2:
+        return '首期只运行两个固定窗口'
+    if spec['enrollment']['minimum_pairs'] > 60:
+        return '最小配对数超过本轮120次调用可支持的范围'
+    if current_build and spec['version'] == experiments.VERSION and spec['baseline_build'] != current_build:
+        return '原设计基线版本已变化；须登记当前实现的新设计，不冒充旧基线'
+    return None
+
+
 def start(store, config, identity, note, at=None):
     _local(config)
     from . import experiment_measurement as measurement
@@ -118,14 +134,9 @@ def start(store, config, identity, note, at=None):
         if digest(encode(spec)) != row['spec_hash'] or identity != 'EX-' + digest(row['proposal_id'] + row['spec_hash'])[:20]:
             raise ValueError('实验设计指纹不一致')
         experiments.validate(spec, row['created_at'])
-        if (spec['route'], spec['change']['id'], spec['primary_metric']) != ('watchlist', CHANGE_ID, METRIC):
-            raise ValueError('首期只支持自选股结构化失效条件及可检验结构指标')
-        if spec['change']['text'] != measurement.CANDIDATE_INSTRUCTION or spec['environment'] != 'ALL':
-            raise ValueError('候选实现与冻结设计不一致，请登记明确的新设计')
-        if spec['enrollment']['windows'] != 2:
-            raise ValueError('首期只运行两个固定窗口')
-        if spec['enrollment']['minimum_pairs'] > 60:
-            raise ValueError('最小配对数超过本轮120次调用可支持的范围')
+        blocker = design_blocker(spec)
+        if blocker:
+            raise ValueError(blocker)
         if at < normalize_time(spec['enrollment']['start_after']):
             raise ValueError('尚未到设计规定的最早启动时间')
         current = build.record(store, config, at)

@@ -2,13 +2,13 @@
 import json
 
 
-def context(store,symbol,stamp,documents):
+def context(store,symbol,stamp,documents,*,scope_version=None):
     allowed={d['id']:d for d in documents if d['cloud_allowed']}
     read={r[0] for r in store.db.execute('SELECT chunk_id FROM learned_chunks WHERE symbol=? AND learned_at<=?',(symbol,stamp))}
     # Exact duplicate content at another URL is already learned for this stock.
-    units={(r['content_hash'],r['ordinal']) for r in store.db.execute('''SELECT d.content_hash,c.ordinal
+    units={(r['content_hash'],r['ordinal']) for r in store.db.execute("""SELECT d.content_hash,c.ordinal
         FROM learned_chunks l JOIN chunks c ON c.id=l.chunk_id JOIN documents d ON d.id=c.doc_id
-        WHERE l.symbol=? AND l.learned_at<=?''',(symbol,stamp))}
+        WHERE l.symbol=? AND l.learned_at<=?""",(symbol,stamp))}
     prior=None;facts=[];seen=set()
     for s in store.db.execute('''SELECT s.*,sn.as_of,sn.packet_json FROM studies s
         JOIN snapshots sn ON sn.id=s.snapshot_id WHERE s.symbol=? AND s.created_at<=?
@@ -16,7 +16,9 @@ def context(store,symbol,stamp,documents):
         result=json.loads(s['result_json']);packet=json.loads(s['packet_json'])
         stock=next((x for x in result.get('stocks',[]) if x['symbol']==symbol),None)
         if not stock:continue
-        if prior is None:
+        # Excerpts below remain usable only against this company's current documents.
+        # A previous unscoped narrative may contain macro information even without a citation.
+        if prior is None and (not scope_version or packet.get('scope_version')==scope_version):
             # Do not replay an aggregate summary after a source was replaced or permission revoked.
             source_ids=packet.get('memory_source_ids',[e['doc_id'] for e in packet.get('evidence',[])])
             safe=all(doc_id in allowed for doc_id in source_ids)

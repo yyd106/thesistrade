@@ -94,6 +94,8 @@ def collect_article(store,run_id,row,source):
 
 
 def collect(store,run_id,config):
+    if config.get('manual_stock_scope'):
+        return collect_company_news(store, run_id, config, market=config.get('_manual_news_market'))
     from .universe import company_targets
     companies=company_targets(store,config)
     active_topics={topic for item in companies for topic in events.profile(config,item['symbol'])}
@@ -123,3 +125,171 @@ def collect(store,run_id,config):
         for r in selected:
             completed+=int(collect_article(store,run_id,r,key))
         store.check(run_id,key,'MARKET','PARTIAL',f'{name}：本页{len(rows)}条，主题筛选{len(relevant)}条，本轮核验{completed}篇正文；仅覆盖选定公开来源，不代表全网新闻',track=False)
+
+
+class SinaCompanyPage(HTMLParser):
+    """Sina puts the local publication time immediately before the headline link."""
+    def __init__(self):
+        super().__init__()
+        self.prefix = ''
+        self.link = None
+        self.label = []
+        self.rows = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a':
+            self.link = dict(attrs).get('href')
+            self.label = []
+
+    def handle_data(self, data):
+        if self.link is None:
+            self.prefix = (self.prefix + data)[-100:]
+        else:
+            self.label.append(data)
+
+    def handle_endtag(self, tag):
+        if tag != 'a':
+            return
+        clock = re.search(r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s*$', self.prefix)
+        if clock and self.link:
+            address = urlsplit(urljoin('https://vip.stock.finance.sina.com.cn', self.link))
+            if (address.scheme in ('http','https') and address.hostname in ('finance.sina.com.cn','cj.sina.cn','t.cj.sina.cn')
+                    and not address.username and not address.password and address.port in (None,80,443)):
+                title = ''.join(self.label).strip()
+                stamp = normalize_time(clock[1] + 'T' + clock[2] + ':00+08:00')
+                self.rows.append((stamp,title,address._replace(scheme='https',netloc=address.hostname).geturl()))
+        self.prefix = ''
+        self.link = None
+        self.label = []
+
+
+def sina_company_headlines(symbol):
+    address = 'https://vip.stock.finance.sina.com.cn/corp/go.php/vCB_AllNewsStock/symbol/' + symbol + '.phtml'
+    raw = sources.fetch(address, max_bytes=800000)
+    try:
+        page = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        page = raw.decode('gb18030')
+    if not re.search(r'<title>[^<]*' + re.escape(symbol[2:]) + r'[^<]*个股资讯',page,re.I):
+        raise ValueError('新浪个股资讯没有确认请求证券')
+    parser = SinaCompanyPage()
+    parser.feed(page)
+    if not parser.rows:
+        raise ValueError('新浪个股资讯没有可解析的带日期标题')
+    return parser.rows
+
+
+def us_company_headlines(query):
+    from urllib.parse import urlencode
+    params = {'q': '"' + query.replace('"', ' ') + '" when:14d', 'hl':'en-US','gl':'US','ceid':'US:en'}
+    body = sources.fetch('https://news.google.com/rss/search?' + urlencode(params), max_bytes=800000)
+    if b'<!DOCTYPE' in body.upper() or b'<!ENTITY' in body.upper():
+        raise ValueError('新闻返回不支持的XML')
+    channel = ET.fromstring(body).find('channel')
+    if channel is None:
+        raise ValueError('公司新闻未返回RSS频道')
+    rows = []
+    for entry in channel.findall('item'):
+        title = (entry.findtext('title') or '').strip()
+        url = (entry.findtext('link') or '').strip()
+        sources.check_url(url)
+        if urlsplit(url).hostname == 'news.google.com':
+            stamp = normalize_time(parsedate_to_datetime(entry.findtext('pubDate', '')).isoformat())
+            rows.append((stamp,title,url))
+    return rows
+
+
+# Query with the issuer name; do not treat the country, industry or venue as
+# its identity. Check headlines again because publisher indexes also return peers.
+US_ISSUERS = {
+    'US:AMZN': ('Amazon.com','Amazon','亚马逊'),
+    'US:HPQ': ('HP Inc.','HP Inc','HPQ','惠普公司','惠普'),
+    'US:INTC': ('Intel Corporation','Intel','英特尔'),
+    'US:NVDA': ('NVIDIA','英伟达','辉达'),
+    'US:TSLA': ('Tesla, Inc.','Tesla','特斯拉'),
+    'US:MRVL': ('Marvell Technology','Marvell','美满电子','迈威尔','邁威爾'),
+    'US:TSM': ('Taiwan Semiconductor Manufacturing','TSMC','台积电','台積電'),
+}
+AMBIGUOUS_NAMES = {
+    'US:AMZN': r'Amazon(?:ian)?\s+(?:rainforest|rain forest|basin|river|jungle)|(?:river|rainforest)\s+(?:in|of)\s+the\s+Amazon|亚马逊(?:地区|河|流域|雨林|森林)',
+    'US:HPQ': r'Hewlett[ -]Packard Enterprise|惠普(?:企业|企業)|慧与|慧與',
+    'US:INTC': r'(?:US|U\.S\.|British|Ukrainian|military|classified|new)\s+intel\b|\bintel\s+(?:on|agenc(?:y|ies))\b',
+    'US:TSLA': r'Nikola Tesla|Tesla coil|尼古拉[·・ ]?特斯拉|特斯拉线圈',
+}
+
+
+def issuer_headline_match(symbol, title, terms):
+    if symbol in AMBIGUOUS_NAMES:
+        title = re.sub(AMBIGUOUS_NAMES[symbol], ' ', title, flags=re.I)
+    if symbol=='US:TSM' and re.search(r"\bTaiwan Semiconductor(?:[’']s)?\s+(?:ADR|stock|shares|earnings)\b", title, re.I):
+        return True
+    return any(term and term.search(title) for term in terms)
+
+
+def collect_company_news(store, run_id, config, *, market=None):
+    """Issuer queries only. Persist matched headline evidence, never a full search feed."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from .news_relevance import COMPANIES, phrase, ticker
+    from .stock_scope import a_share_symbols, us_symbols
+    from .universe import company_targets
+
+    allowed = a_share_symbols(store, config) | us_symbols(config)
+    companies = {i['symbol']: i.get('name') or i['symbol'] for i in
+                 [*company_targets(store, config), *config.get('manual_us_stocks', [])] if i['symbol'] in allowed}
+    if market not in (None, 'A', 'US'):
+        raise ValueError('未知公司新闻市场')
+    if market is not None:
+        companies = {symbol:name for symbol,name in companies.items()
+                     if symbol.startswith('US:') == (market=='US')}
+    at = now()
+    earliest = normalize_time((datetime.fromisoformat(at) - timedelta(days=14)).isoformat())
+
+    def query(item):
+        symbol, name = item
+        is_us = symbol.startswith('US:')
+        code = symbol[3:] if is_us else symbol[2:]
+        names = [n for n in [name, *COMPANIES.get(symbol, ('', ''))[0].split('|')]
+                 if n and n not in (symbol, code)]
+        names = US_ISSUERS.get(symbol, names)
+        terms = [phrase(n) for n in names] + [ticker(symbol)]
+        try:
+            news = us_company_headlines(names[0] if names else code) if is_us else sina_company_headlines(symbol)
+            rows = [(stamp,title,url) for stamp,title,url in news if earliest <= stamp <= at
+                    and issuer_headline_match(symbol, title, terms)]
+            return symbol, sorted(set(rows), reverse=True)[:8], None
+        except Exception as exc:
+            return symbol, [], str(exc)[:180]
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for symbol, rows, error in workers.map(query, companies.items()):
+            if error:
+                store.check(run_id, 'company_news_search', symbol, 'FAILED', error)
+                continue
+            added = 0
+            for stamp, title, url in rows:
+                raw = json.dumps({'symbol':symbol,'published_at':stamp,'title':title,'url':url},
+                                 ensure_ascii=False,sort_keys=True).encode('utf-8')
+                _, created = store.add_document(symbol=symbol, kind='stock_news_brief', title=title,
+                    source='company_news_search', url=url, published_at=stamp, pages=[(None, title)],
+                    raw_path=store.raw(raw, '.json'), quality='headline_only', cloud_allowed=True)
+                added += int(created)
+            store.check(run_id, 'company_news_search', symbol, 'OK',
+                        f'按公司查询并核对标题，命中{len(rows)}条，新增或修订{added}条；仅作新闻线索')
+
+
+def company_news_evidence(store, symbol, at):
+    """Return current, dated company headlines separately from filing evidence."""
+    from datetime import timedelta
+    cutoff = normalize_time((datetime.fromisoformat(at) - timedelta(days=14)).isoformat())
+    rows = store.db.execute("""
+        SELECT d.id, d.title, d.url, d.published_at FROM documents d JOIN document_meta m ON m.doc_id=d.id
+        WHERE d.symbol=? AND d.kind='stock_news_brief' AND d.published_at>=? AND d.available_at<=?
+        AND d.cloud_allowed=1 AND m.ready_at<=? AND NOT EXISTS(
+            SELECT 1 FROM document_meta n JOIN documents nd ON nd.id=n.doc_id WHERE n.family_id=m.family_id
+            AND n.ready_at<=? AND nd.available_at<=? AND (n.ready_at>m.ready_at OR (n.ready_at=m.ready_at AND nd.rowid>d.rowid)))
+        ORDER BY d.published_at DESC,d.id LIMIT 8""", (symbol,cutoff,at,at,at,at))
+    return [{'doc_id': d['id'], 'evidence_id': d['id'] + ':0', 'title': d['title'],
+             'text': d['title'], 'url': d['url'], 'published_at': d['published_at'],
+             'quality': 'headline_only'} for d in rows]

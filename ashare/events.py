@@ -56,6 +56,12 @@ def relevance(config,symbol,title,text=''):
 def routed(store,config,symbol,at):
     """Keep background news out of the company prompt and deterministic entry gates."""
     own=store.documents_as_of(at,symbol)
+    if config.get('manual_stock_scope'):
+        from .stock_scope import a_share_symbols, us_symbols
+        if symbol not in a_share_symbols(store, config, at) | us_symbols(config):
+            return [], [], []
+        cutoff=(datetime.fromisoformat(at)-timedelta(days=14)).isoformat()
+        return [d for d in own if d['kind']!='stock_news_brief' or d['published_at']>=cutoff], [], []
     topics=profile(config,symbol)
     cutoff=(datetime.fromisoformat(at)-timedelta(days=config.get('external_news_lookback_days',30))).isoformat()
     shared=[];links=[];background=[];clusters=[]

@@ -22,7 +22,7 @@ def mk_bars(n=90, close=100, drop_last=0):
 
 def tq(bars): return json.dumps({'data': {SYMBOL: {'day': bars}}}).encode()
 def tqfq(bars): return json.dumps({'data': {SYMBOL: {'qfqday': bars}}}).encode()
-def em(bars): return json.dumps({'data': {'klines': [','.join(b) for b in bars]}}).encode()
+def em(bars): return json.dumps({'data': {'market':0,'code':SYMBOL[2:],'klines': [','.join(b) for b in bars]}}).encode()
 def sina(bars): return json.dumps([{'day': b[0], 'open': b[1], 'close': b[2], 'high': b[3], 'low': b[4], 'volume': int(float(b[5])) * 100} for b in bars]).encode()
 
 BARS = mk_bars()

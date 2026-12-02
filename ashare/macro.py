@@ -93,6 +93,7 @@ def validate(result,news,assets=None):
  return result
 
 def research(store,config,news,at,model_fn=None):
+ if config.get('manual_stock_scope'):return {'status':'DISABLED','events':[]}
  if not news:return {'summary':'本窗口没有待研究的全球宏观新闻','events':[]}
  from .observation import registry,sync_event
  assets=registry(store)

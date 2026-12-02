@@ -2,7 +2,7 @@
 import json
 import math
 import statistics
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from . import sources
 from .storage import now, normalize_time
 
@@ -25,7 +25,7 @@ def peers(config,symbol):
 
 def parse(raw,symbol,day,index=False):
     obj=json.loads(raw);series=obj['data'][symbol]
-    basis='QFQ_SNAPSHOT' if series.get('qfqday') else 'INDEX_PRICE' if index else 'UNADJUSTED'
+    basis='INDEX_PRICE' if index else 'QFQ_SNAPSHOT' if series.get('qfqday') else 'UNADJUSTED'
     bars=series.get('qfqday') or series.get('day')
     if not isinstance(bars,list):raise ValueError('量价序列格式错误')
     out=[]
@@ -76,39 +76,114 @@ def collect_comparisons(store,run_id,config):
             store.record_attempt('comparison_series','MARKET','FAILED',str(exc),resource_key=symbol,title=name,run_id=run_id)
 
 
-def comparison(own,other,period):
+def comparison(own,other,period,expected_day=None):
     if own['basis']=='UNADJUSTED' or other['basis']=='UNADJUSTED':return None
-    start,end=own['bars'][-period-1]['date'],own['bars'][-1]['date']
-    by={b['date']:b['close'] for b in other['bars']}
-    if other['bars'][-1]['date']!=end or start not in by:return None
-    result=(by[end]/by[start]-1)*100
-    own_ret=(own['bars'][-1]['close']/own['bars'][-period-1]['close']-1)*100
-    return {'起始日':start,'截止日':end,'收益（%）':round(result,2),'个股超额（百分点）':round(own_ret-result,2)}
+    if own.get('source','tencent_daily')!=other.get('source','tencent_daily'):return None
+    left,right=own['bars'][-period-1:],other['bars'][-period-1:]
+    dates=[b['date'] for b in left]
+    if len(left)!=period+1 or dates!=[b['date'] for b in right]:return None
+    if any(bar['volume']<=0 for series in (left,right) for bar in series):return None
+    if expected_day:
+        from .calendar import trading_day
+        if dates[-1]!=expected_day:return None
+        start,end=date.fromisoformat(dates[0]),date.fromisoformat(expected_day)
+        days=[start+timedelta(days=i) for i in range((end-start).days+1)]
+        if any(trading_day(day) is None for day in days):return None
+        if dates!=[day.isoformat() for day in days if trading_day(day)]:return None
+    result=(right[-1]['close']/right[0]['close']-1)*100
+    own_ret=(left[-1]['close']/left[0]['close']-1)*100
+    return {'起始日':dates[0],'截止日':dates[-1],'收益（%）':round(result,2),'个股超额（百分点）':round(own_ret-result,2)}
 
 
-def assemble(store,config,run_id,symbol,raw,day,at=None):
-    own=parse(raw,symbol,day);result=features(own);gaps=[];rows={}
+def mirror_series(store, run_id, code, day, name):
+    index = code == BENCHMARK['symbol']
+    basis = 'index' if index else 'qfq'
+    resource = 'eastmoney:' + code
+    key = f'{resource}:{basis}:{day}'
+    cached = store.db.execute('SELECT payload_json FROM comparison_series WHERE run_id=? AND symbol=?',
+                              (run_id, key)).fetchone()
+    if cached:
+        payload = json.loads(cached[0])
+        return None if 'error' in payload else payload
+    try:
+        raw, bars = sources._eastmoney_raw(code, 0 if index else 1)
+        normalized = sources.tencent_wrap(code, 'day' if index else 'qfqday', bars)
+        payload = parse(normalized, code, day, index)
+        expected = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+        if payload['bars'][-1]['date'] != expected:
+            raise ValueError('日线未覆盖指定交易日 ' + expected)
+    except Exception as exc:
+        error = str(exc)[:180] or type(exc).__name__
+        payload = {'error': error}
+    else:
+        payload['raw_path'] = store.raw(raw, '.json')
+    stamp = now()
+    payload.update(symbol=code, source='eastmoney_daily', cutoff=day, ready_at=stamp)
+    error = payload.get('error')
+    with store.db:
+        store.db.execute('INSERT OR REPLACE INTO comparison_series VALUES(?,?,?,?)',
+                         (run_id, key, stamp, json.dumps(payload, ensure_ascii=False)))
+        store.record_attempt('comparison_series', 'MARKET', 'FAILED' if error else 'OK',
+                             '东方财富同源对照：' + error if error else '',
+                             resource_key=resource, title=name, run_id=run_id, at=stamp)
+    return None if error else payload
+
+
+def collect_context(store,config,run_id,symbol,raw,day,own_source):
+    # The cutoff is the calendar day immediately after the last completed session.
+    expected=(date.fromisoformat(day)-timedelta(days=1)).isoformat()
+    try:
+        result=assemble(store,config,run_id,symbol,raw,day,own_source=own_source,expected_day=expected)
+    except (ValueError,KeyError,TypeError,IndexError) as exc:
+        # A short, suspended or malformed target must not borrow older target prices.
+        result={'缺口':['个股量价及市场对照未完成核验：'+str(exc)[:120]],'市场与行业对照':[]}
+    else:
+        if all(row['20日'] and row['60日'] for row in result.get('市场与行业对照',[])):
+            return result
+    mirror={}
+    for code,name in [(symbol,symbol),(BENCHMARK['symbol'],BENCHMARK['name']),*peers(config,symbol)]:
+        series = mirror_series(store, run_id, code, day, name)
+        if series is not None:
+            mirror[code] = series
+        elif code == symbol:
+            return result
+    candidate=assemble(store,config,run_id,symbol,raw,day,mirror=mirror,expected_day=expected)
+    # Never replace already verified evidence with a worse partial fallback.
+    def covered(context):
+        return {(row['symbol'],period) for row in context['市场与行业对照']
+                for period in ('20日','60日') if row[period]}
+    return candidate if covered(candidate)>covered(result) else result
+
+
+def assemble(store,config,run_id,symbol,raw,day,at=None,*,own_source='tencent_daily',expected_day=None,mirror=None):
+    own=mirror[symbol] if mirror is not None else {**parse(raw,symbol,day),'source':own_source}
+    result=features(own);gaps=[]
     stamp=normalize_time(at or now())
-    for row in store.db.execute('SELECT * FROM comparison_series WHERE run_id=? AND ready_at<=?',(run_id,stamp)):
-        rows[row['symbol']]=dict(row)
     comparisons=[]
     for code,name in [(BENCHMARK['symbol'],BENCHMARK['name']),*peers(config,symbol)]:
-        stored=rows.get(code)
-        if stored is None:
-            # A transient fetch failure does not erase a completed trading day's
-            # already collected prices. Only consider the latest known revision;
-            # never search backwards for an older, more convenient comparison.
-            cached=store.db.execute('SELECT * FROM comparison_series WHERE symbol=? AND ready_at<=? ORDER BY ready_at DESC,rowid DESC LIMIT 1',(code,stamp)).fetchone()
-            stored=dict(cached) if cached else None
-        row=json.loads(stored['payload_json']) if stored else None
+        if mirror is not None:
+            row=mirror.get(code)
+            ready=row['ready_at'] if row else None
+            source_run=run_id if row else None
+        else:
+            # Prefer this attempt to older revisions. A failed fetch may reuse only the
+            # newest known revision, still subject to all date, source and basis checks.
+            stored=store.db.execute('SELECT * FROM comparison_series WHERE symbol=? AND ready_at<=? '
+                                    'ORDER BY (run_id=?) DESC,ready_at DESC,rowid DESC LIMIT 1',
+                                    (code,stamp,run_id)).fetchone()
+            row=json.loads(stored['payload_json']) if stored else None
+            ready=stored['ready_at'] if stored else None
+            source_run=stored['run_id'] if stored else None
         if row and row.get('symbol')!=code:row=None
-        returns={str(n):comparison(own,row,n) if row else None for n in (20,60)}
+        returns={str(n):comparison(own,row,n,expected_day) if row else None for n in (20,60)}
         if not all(returns.values()):gaps.append(name+'缺少同区间、可比口径行情')
         comparisons.append({'symbol':code,'名称':name,'类型':'宽基指数' if code==BENCHMARK['symbol'] else '业务参考股',
             '20日':returns['20'],'60日':returns['60'],'原始资料':row.get('raw_path') if row else None,
-            '获取时间':stored['ready_at'] if stored else None,
-            '使用方式':('本轮获取' if stored['run_id']==run_id else '复用同交易日历史资料') if stored and all(returns.values()) else '待补齐',
-            '来源批次':stored['run_id'] if stored else None})
+            '行情来源':row.get('source','tencent_daily') if row else None,'获取时间':ready,
+            '使用方式':('本轮获取' if source_run==run_id else '复用同交易日历史资料') if all(returns.values()) else '待补齐',
+            '来源批次':source_run})
+    if mirror is not None:
+        result.update(个股对照行情来源=own['source'],raw_path=own['raw_path'])
     peer_count=len(peers(config,symbol));basket={}
     for n in (20,60):
         vals=[r[f'{n}日'] for r in comparisons if r['类型']=='业务参考股']
