@@ -1,5 +1,6 @@
 """Local-only paper execution. No broker client, account secret or live order endpoint exists."""
 from __future__ import annotations
+from . import stock_scope
 from .exposure import symbol_cap_pct, buy_blocker, risk_caps_active
 
 import json
@@ -136,6 +137,9 @@ def buy_order_terms(store,config,plan,q,at,*,account=None,persist_recheck=False)
     execution_allowed(store,config,at,'BUY')
     if config['mode']!='paper':raise ValueError('RESEARCH_MODE')
     at=normalize_time(at);symbol=plan['symbol']
+    config = stock_scope.effective_config(store, config)
+    if stock_scope.a_entry_window_missing(store, config, at):raise ValueError('A_SHARE_WINDOW_PENDING')
+    if not stock_scope.allows_entry(config, 'watchlist', symbol):raise ValueError('MANUAL_STOCK_SCOPE')
     if contains(store,config,symbol):raise ValueError('RESEARCH_ONLY')
     fresh=store.db.execute('SELECT * FROM plans WHERE id=?',(plan['id'],)).fetchone()
     if fresh and fresh['symbol']!=symbol:raise ValueError('PLAN_SYMBOL_MISMATCH')
@@ -148,6 +152,8 @@ def buy_order_terms(store,config,plan,q,at,*,account=None,persist_recheck=False)
     a=account if account is not None else _account_without_initialize(store,at)
     p=a['positions'].get(symbol,{'qty':0,'sellable_qty':0,'cost_cents':0})
     params=json.loads(fresh['payload_json']);levels=params.get('levels') or {}
+    if stock_scope.enabled(config) and params.get('scope_version')!=stock_scope.FEATURE:
+        raise ValueError('手工名单需要新的公司研究计划')
     blocker=buy_blocker(store,config,at,params)
     if blocker:raise ValueError(blocker)
     price=q['price_cents'];lot=config['paper_lot_size']
@@ -328,11 +334,13 @@ def settle(store,config,at):
     refresh(store,config,at)
     store.db.execute('BEGIN IMMEDIATE')
     try:
+        config = stock_scope.effective_config(store, config)
         refresh_inside(store,config,at)
+        a_window_missing = stock_scope.a_entry_window_missing(store, config, at)
         for order in store.db.execute("SELECT * FROM paper_orders WHERE status IN ('OPEN','PARTIAL') ORDER BY created_at,id").fetchall():
             o=dict(order)
             from .research_only import contains
-            if contains(store,config,o['symbol']):
+            if contains(store,config,o['symbol']) or (o['side']=='BUY' and (a_window_missing or not stock_scope.allows_entry(config, 'watchlist', o['symbol']))):
                 store.db.execute("UPDATE paper_orders SET status='CANCELLED',reserved_cents=0 WHERE id=?",(o['id'],));continue
             terms=store.db.execute('SELECT config_json FROM paper_order_terms WHERE order_id=?',(o['id'],)).fetchone()
             order_config={**config,**json.loads(terms[0])} if terms else config
@@ -345,6 +353,8 @@ def settle(store,config,at):
                 store.db.execute("UPDATE paper_orders SET status='EXPIRED',reserved_cents=0 WHERE id=?",(o['id'],));continue
             q=store.latest_quote(o['symbol'],at)
             if o['side']=='BUY':
+                if stock_scope.enabled(config) and json.loads(plan['payload_json']).get('scope_version')!=stock_scope.FEATURE:
+                    store.db.execute("UPDATE paper_orders SET status='CANCELLED',reserved_cents=0 WHERE id=?",(o['id'],));continue
                 from .portfolio_risk import halted
                 from .plan_recheck import check
                 if pending(store) or halted(store) or buy_blocker(store,config,at,json.loads(plan['payload_json'])) or check(store,config,dict(plan),at):

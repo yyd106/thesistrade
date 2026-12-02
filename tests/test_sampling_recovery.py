@@ -3,6 +3,7 @@ import copy
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -77,6 +78,10 @@ class SamplingHistoryTests(unittest.TestCase):
     at = '2027-01-01T12:00:00+00:00'
 
     def setUp(self):
+        # Seed the historical multi-route designs exercised by these evidence/lifecycle tests.
+        supported = patch('ashare.experiment_runner.design_blocker', return_value=None)
+        supported.start()
+        self.addCleanup(supported.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(self.tmp.name)
         self.cfg = {'data_dir': self.tmp.name, 'deployment_role': 'research', 'evaluation_horizon_days': 20}

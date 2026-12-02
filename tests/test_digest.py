@@ -18,6 +18,14 @@ class DigestTests(unittest.TestCase):
     tearDown = workflow_fixtures.WorkflowTests.tearDown
     plan = workflow_fixtures.WorkflowTests.plan
 
+    def test_collection_digest_counts_actual_backup_failures(self):
+        for source,status in [('sina_daily','ACCEPTED'),('sina_daily','SKIPPED'),('sina_daily','REJECTED'),
+                              ('eastmoney_daily','FETCH_FAILED'),('research_budget','PARTIAL')]:
+            self.store.record_attempt(source,SYMBOL,status,at=utc('12:00'))
+        summary=digest.collection(self.store,utc('12:00'),utc('12:01'))
+        self.assertEqual((summary['attempts'],summary['failed']),(5,2))
+        self.assertEqual({r['source']:r['count'] for r in summary['top_failures']},{'sina_daily':1,'eastmoney_daily':1})
+
     def seed_day(self):
         self.plan()
         db = self.store.db

@@ -27,7 +27,9 @@ def status(store,config):
     from .notices import open_for_display as open_notices
     from .withdrawals import status as withdrawal_status
     from .freshness_sync import cloud_view as freshness_view
-    at=now();a=account(store,at);a['risk']=state(store);a['investment_policy']=public()
+    from .stock_scope import effective_config
+    config = effective_config(store, config)
+    at=now();a=account(store,at);a['risk']=state(store);a['investment_policy']=public(config)
     cache=copy.deepcopy(value(store,'display',{}))
     if not cache:
         # No public account setup is available before the signed migration completes.
@@ -35,7 +37,27 @@ def status(store,config):
     # A section missing from a partial display update is re-sent by research within one publication.
     cache.setdefault('watchlist',[]);cache.setdefault('observation',{'items':[]});cache.setdefault('reviews',[])
     cache['observation'].setdefault('items',[])
+    from .manual_windows import REST_TIMES, TRADING_TIMES
+    # Display caches can precede a signed scope change. The effective configuration owns the list and times.
+    if not cache.get('schedule') or cache['schedule'].get('manual_stock_scope') or config.get('manual_stock_scope'):
+        cache['schedule']={'collection':config['collection_times'], 'slots':config['slot_times'],
+                           'review':config['review_time'], 'execution_mode':config['slot_execution_mode']}
+    if config.get('manual_stock_scope'):
+        cache['schedule'].update(manual_stock_scope=True, collection=list(TRADING_TIMES),
+                                 rest_collection=list(REST_TIMES), manual_us_stocks=config.get('manual_us_stocks', []))
     cache['fixed_watchlist']=config['watchlist']
+    if config.get('manual_stock_scope'):
+        # The saved display can precede the first scoped publication, or a list removal.
+        from .stock_scope import a_share_symbols
+        from .observation import view as observation_view
+        allowed_cn = a_share_symbols(store,config,at)
+        cache['watchlist']=[w for w in cache['watchlist'] if w['symbol'] in allowed_cn]
+        incoming={w['asset']:w.get('company_news',[]) for w in cache['observation']['items']}
+        cache['observation']=observation_view(store,at,config)
+        for w in cache['observation']['items']:
+            w['company_news']=incoming.get(w['asset'],[])
+        cache['dynamic']={'enabled':False,'items':[],'recent_news':[],'fills':[],'global':{'items':[]},'state':{},'balance':{}}
+        cache['industry']={}
     from .research_only import contains
     for member in (cache.get('industry') or {}).get('members',[]):
         member['research_only']=contains(store,config,member['symbol'])
@@ -66,7 +88,7 @@ def status(store,config):
         cache['reviews']=value(store,'display_reviews',cache['reviews'])
     cache['supervision']=value(store,'display_supervision',cache.get('supervision',{'items':[]}))
     from .page_display import apply as apply_page_display
-    apply_page_display(store,cache)
+    apply_page_display(store,cache,config)
     from .review_presentation import refresh_accounting
     refresh_accounting(store, cache['reviews'])
     result={**cache,'version':__version__,'at':at,'mode':'paper','live_execution':False,'model_auth':'LOCAL_RESEARCH','deployment_role':'cloud',

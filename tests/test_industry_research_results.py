@@ -118,6 +118,43 @@ class ResearchResultTests(unittest.TestCase):
         self.assertFalse(universe.permit(self.store, self.cfg, 'sz300499', self.later(8)))
         self.assertEqual(industry.state(self.store, industry.latest(self.store, self.later(31))[0], self.later(31)), 'ARCHIVED')
 
+    def test_unrelated_document_changes_rank_but_reuses_the_industry_study(self):
+        query = '液冷'
+        before = self.store.search(query, self.at)
+        _, first_status, first = self.run_discovery()
+        self.store.add_document(symbol='sh600519', kind='company_report', title='独立披露',
+                                source='company', url='https://example.org/unrelated', published_at=self.at,
+                                first_seen_at=self.at, ready_at=self.at, pages=[(1, '本次会议审议了日常事项。')],
+                                raw_path=self.store.raw(b'unrelated', '.txt'), quality='text', cloud_allowed=True)
+        after = self.store.search(query, self.at)
+        self.assertEqual([row['evidence_id'] for row in before], [row['evidence_id'] for row in after])
+        self.assertNotEqual([row['rank'] for row in before], [row['rank'] for row in after])
+        _, status, reused = self.run_discovery(cycle='next', model=lambda *args: self.fail('extra model call'))
+        self.assertEqual((first_status, status), ('DONE', 'DONE'))
+        self.assertTrue(reused['reused'])
+        self.assertEqual(first['input_fingerprint'], reused['input_fingerprint'])
+
+    def test_changed_body_evidence_order_or_prior_thesis_requires_research(self):
+        self.document(self.text + '另有项目。', url='https://example.org/second')
+        hits = self.store.search('液冷', self.at)
+        self.assertEqual(len(hits), 2)
+        def run(cycle):
+            with patch.object(self.store, 'search', return_value=hits):
+                _, status, payload = self.run_discovery(cycle=cycle)
+            self.assertEqual(status, 'DONE')
+            self.assertFalse(payload.get('reused'))
+            return payload['input_fingerprint']
+
+        original = run('initial')
+        hits[0] = {**hits[0], 'text': hits[0]['text'] + '披露更正'}
+        changed_body = run('changed-body')
+        self.assertNotEqual(original, changed_body)
+        hits.reverse()
+        changed_order = run('changed-order')
+        self.assertNotEqual(changed_body, changed_order)
+        self.save()
+        self.assertNotEqual(changed_order, run('changed-thesis'))
+
     def test_retry_preserves_accepted_references_when_only_remainder_returns(self):
         bad = self.proposal() | {'topic': '错误引文'}
         bad['facts'][0]['quote'] = '不存在于原文的断言'

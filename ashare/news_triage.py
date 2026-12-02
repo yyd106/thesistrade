@@ -96,6 +96,7 @@ def diverse(news,limit):
  return selected
 
 def select(store,config,candidates,at,model_fn=None):
+ if config.get('manual_stock_scope'):return [],{'reviewed':0,'status':'DISABLED'}
  p=policy(config);at=normalize_time(at);pending=[];cached={n['id']:context(store,n,at) for n in candidates}
  for n in candidates:
   if cached[n['id']]:continue

@@ -466,6 +466,11 @@ def storage_worker(config, at, cancel=None):
                   'cancelled': comp['cancelled'] or inventory_cancelled,
                   'seconds': round(time.monotonic() - start, 2),
                   'inventory_refreshed': inventory_refreshed, 'inventory_seconds': inventory_seconds}
+        if config.get('research_retention_enabled') is True and not result['cancelled'] and not (cancel and cancel.is_set()):
+            from .research_retention import run as retain_research
+            result['research_retention'] = retain_research(store.db, store.root, at, apply=True, cancel=cancel)
+            result['cancelled'] = bool(cancel and cancel.is_set())
+            result['seconds'] = round(time.monotonic() - start, 2)
         with store.db:
             store.db.execute("INSERT OR REPLACE INTO service_state VALUES('storage_maintenance',?)",
                              (json.dumps(result, ensure_ascii=False),))
@@ -481,6 +486,9 @@ def run(store, config, at=None):
     if role != 'cloud':
         result['outbox_pruned'] = prune_outbox(store)
     if role == 'cloud':
+        if config.get('research_retention_enabled') is True:
+            from .research_retention import stale_export_cache
+            result['research_export_retention'] = stale_export_cache(store.db, at, apply=True)
         result['ledger_changes_pruned'] = prune_ledger_changes(store, at=at)
     result['disk'] = disk_status(store, config)
     with store.db:

@@ -1,5 +1,6 @@
 """News-strategy paper orders and lots; the only shared mutation is account cash."""
 from __future__ import annotations
+from . import stock_scope
 from .exposure import symbol_cap_pct, buy_blocker, risk_caps_active
 
 import json
@@ -71,6 +72,8 @@ def submit(store,config,case,side,q,at,reason,sell_qty=None,exposure_order=None)
  store.db.execute('BEGIN IMMEDIATE')
  try:
   from .research_only import contains
+  config = stock_scope.effective_config(store, config)
+  if side=='BUY' and not stock_scope.allows_entry(config, 'dynamic', sym):raise ValueError('MANUAL_STOCK_SCOPE')
   if contains(store,config,sym):raise ValueError('RESEARCH_ONLY')
   refresh_inside(store,config,at)
   if side=='BUY' and pending(store):
@@ -156,13 +159,14 @@ def settle(store,config,at):
  refresh(store,config,at)
  store.db.execute('BEGIN IMMEDIATE')
  try:
+  config = stock_scope.effective_config(store, config)
   refresh_inside(store,config,at)
   for row in store.db.execute("SELECT * FROM dynamic_orders WHERE status IN ('OPEN','PARTIAL') ORDER BY created_at,id").fetchall():
    o=dict(row);terms=json.loads(o['terms_json']);terms={**config,**terms}
    from .exposure import order_can_settle_inside
    if not order_can_settle_inside(store,config,at,'dynamic',o,terms):continue
    from .research_only import contains
-   if contains(store,config,o['symbol']):
+   if contains(store,config,o['symbol']) or (o['side']=='BUY' and not stock_scope.allows_entry(config, 'dynamic', o['symbol'])):
     store.db.execute("UPDATE dynamic_orders SET status='CANCELLED',reserved_cents=0 WHERE id=?",(o['id'],));continue
    if o['side']=='BUY' and (pending(store) or halted(store)):
     store.db.execute("UPDATE dynamic_orders SET status='CANCELLED',reserved_cents=0 WHERE id=?",(o['id'],));continue
@@ -230,6 +234,9 @@ def run_slot(store,config,at=None,refresh=True):
  scheduled=at
  if refresh and (datetime.fromisoformat(now())-datetime.fromisoformat(scheduled)).total_seconds()>=config['slot_deadline_seconds']:return {'status':'MISSED','submitted':0,'fills':0}
  cases=[dict(r) for r in store.db.execute("SELECT * FROM dynamic_cases WHERE status='READY' OR id IN (SELECT case_id FROM dynamic_lots WHERE qty>0) ORDER BY created_at,id")]
+ config = stock_scope.effective_config(store, config)
+ if stock_scope.enabled(config):
+  cases=[c for c in cases if case_position(store,c['id'],at)['qty']]
  symbols={c['symbol'] for c in cases}|{r[0] for r in store.db.execute('SELECT symbol FROM dynamic_orders WHERE status IN '+OPEN)}
  if refresh and symbols:
   try:refresh_quotes(store,symbols)

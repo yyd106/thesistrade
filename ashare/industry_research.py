@@ -98,7 +98,7 @@ def accept_result(store,result,domain,hits,identities,stamp,limit,previous):
 
 
 def run(store,config,cycle=None,*,deadline=None,model_fn=None,collect_fn=None,at=None):
-    if not config.get('industry_enabled'):return {'status':'DISABLED'}
+    if config.get('manual_stock_scope') or not config.get('industry_enabled'):return {'status':'DISABLED'}
     from .observation import registry,refresh_registry
     from .model import run_json
     from .industry_sources import collect,coverage
@@ -132,6 +132,8 @@ def run(store,config,cycle=None,*,deadline=None,model_fn=None,collect_fn=None,at
                     c=store.db.execute('SELECT text FROM chunks WHERE id=?',(f['evidence_id'],)).fetchone()
                     hits.append({'evidence_id':f['evidence_id'],'text':c[0],**{k:docs[f['doc_id']][k] for k in ('symbol','kind','title','url','published_at')}});ids.add(f['evidence_id'])
         hits=sorted(hits,key=lambda h:h['published_at'],reverse=True)[:16]
+        # BM25 selects evidence; its value drifts as unrelated documents enter the corpus.
+        hits = [{key: value for key, value in hit.items() if key != 'rank'} for hit in hits]
         body='\n'.join(h['text'] for h in hits)
         selected={k:v for k,v in identities.items() if v.get('kind')=='STOCK' and (k in {h['symbol'] for h in hits} or len(v.get('name',''))>=3 and v['name'] in body or k in {h['symbol'] for h in prior})}
         packet={'rule_version':RULE_VERSION,'domain':domain,'as_of':stamp,'identities':selected,'evidence':hits,'previous':[{'topic':h['payload']['topic'],'symbol':h['symbol'],'method':h['method'],'thesis':h['payload']['thesis'],'state':h['state']} for h in prior]}

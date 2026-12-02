@@ -36,8 +36,8 @@ def admitted_kind(item):
     return item['asset'] in FIXED or (item.get('category') in ('CN', 'US') and item.get('kind') == 'STOCK')
 
 
-def public():
-    return {'version': VERSION, 'mode': 'paper', 'max_assets': MAX_ASSETS, 'fixed_assets': list(FIXED),
+def public(config=None):
+    return {'version': VERSION, 'mode': 'paper', 'max_assets': MAX_ASSETS, 'fixed_assets': [] if (config or {}).get('manual_stock_scope') else list(FIXED),
             'max_drawdown_bps': DRAWDOWN_BPS, 'leverage': False, 'holding_unit': 'DAYS',
             'recheck_seconds': RECHECK_SECONDS, 'review_context_hours': 48,
             'breach_action': 'HALT_CANCEL_BUYS_ORDERLY_EXIT', 'automatic_resume': False}

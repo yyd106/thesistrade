@@ -32,6 +32,7 @@ DEFAULTS = {
  'research_reuse_hours':0,
  'portfolio_refresh_minutes':55,
  'backup_hourly_keep':6,'backup_daily_keep':7,
+ 'research_retention_enabled':False,
  'disk_free_warn_gb':10,'db_size_warn_gb':5,'storage_budget_gb':30,
  'evaluation_enabled':True,'evaluation_time':'19:10','evaluation_horizon_days':20,
  'weekly_report_weekday':5,'weekly_report_time':'10:00','digest_time':'23:50',
@@ -49,7 +50,18 @@ DEFAULTS = {
 
 
 def validate_settings(config):
+    if type(config.get('research_retention_enabled', False)) is not bool:
+        raise ValueError('research_retention_enabled 必须为布尔值')
+    from .stock_scope import us_symbols, valid_name
+    manual = config.get('manual_stock_scope', False)
+    if type(manual) is not bool:
+        raise ValueError('manual_stock_scope 必须为布尔值')
+    us = us_symbols(config)
+    if us and not manual:
+        raise ValueError('手工美股名单需要启用固定股票范围')
     for item in config.get('watchlist', []):
+        if manual and not valid_name(item.get('name')):
+            raise ValueError('手工 A 股名称须为非空文本，最多200个字')
         if type(item.get('research_only', False)) is not bool:
             raise ValueError('research_only必须为布尔值')
     if config.get('deployment_role','standalone') not in ('standalone','cloud','research'):raise ValueError('节点角色无效')
@@ -61,7 +73,9 @@ def validate_settings(config):
     if config.get('investment_policy'):
         if config.get('mode') != 'paper' or config.get('live_execution_enabled'):
             raise ValueError('当前投资政策仅允许无杠杆模拟账户')
-        if len(config.get('watchlist', [])) > 36:
+        if manual and len(config.get('watchlist', [])) + len(us) > 40:
+            raise ValueError('手工股票总数超出当前模拟账户的40个研究名额')
+        if not manual and len(config.get('watchlist', [])) > 36:
             raise ValueError('总观察额度40，须为四个固定资产保留名额')
     for k,v in DEFAULTS.items():
         config.setdefault(k,v)

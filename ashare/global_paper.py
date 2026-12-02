@@ -2,6 +2,7 @@
 
 No broker APIs, borrowing, short selling, derivatives or leveraged ETFs.
 """
+from . import stock_scope
 from .exposure import symbol_cap_pct, buy_blocker
 
 import json
@@ -79,6 +80,9 @@ def submit(store, config, symbol, side, q, plan, item, at, sell_qty=None, exposu
     store.db.execute('BEGIN IMMEDIATE')
     try:
         from .research_only import contains
+        config = stock_scope.effective_config(store, config)
+        if side=='BUY' and stock_scope.us_entry_paused(store, config, symbol):raise ValueError('晨间A股优先发布，美股暂不新增买入')
+        if side=='BUY' and not stock_scope.allows_entry(config, 'global', symbol, store):raise ValueError('MANUAL_STOCK_SCOPE')
         if contains(store,config,symbol):raise ValueError('RESEARCH_ONLY')
         refresh_inside(store,config,at)
         if side=='BUY' and pending(store):
@@ -105,6 +109,8 @@ def submit(store, config, symbol, side, q, plan, item, at, sell_qty=None, exposu
                 raise ValueError('ACCOUNT_DRAWDOWN_HALT')
             # Re-read plan in the reservation transaction, reject superseded inference.
             current = store.db.execute('SELECT * FROM global_plans WHERE id=?', (plan['id'],)).fetchone() if plan else None
+            if stock_scope.enabled(config) and (not current or json.loads(current['payload_json']).get('scope_version') != stock_scope.FEATURE):
+                raise ValueError('手工股票名单需要新的公司研究计划')
             blockers = eligibility(store, dict(current) if current else None, item, at)
             if blockers:
                 raise ValueError('；'.join(blockers))
@@ -179,6 +185,7 @@ def settle(store, config, at, selected):
     fills = []
     from . import portfolio_strategy as ps
     try:
+        config = stock_scope.effective_config(store, config)
         refresh_inside(store,config,at)
         for row in store.db.execute("SELECT * FROM global_orders WHERE status IN ('OPEN','PARTIAL') ORDER BY created_at,id").fetchall():
             o = dict(row)
@@ -188,10 +195,14 @@ def settle(store, config, at, selected):
             def cancel(status='CANCELLED'):
                 store.db.execute('UPDATE global_orders SET status=?,reserved_cents=0 WHERE id=?', (status, o['id']))
             from .research_only import contains
-            if contains(store,config,o['symbol']):cancel();continue
+            if contains(store,config,o['symbol']) or (o['side']=='BUY' and not stock_scope.allows_entry(config, 'global', o['symbol'], store)):cancel();continue
             if o['expires_at'] <= at:
                 cancel('EXPIRED');continue
             plan = store.db.execute('SELECT * FROM global_plans WHERE id=?', (o['plan_id'],)).fetchone()
+            if o['side']=='BUY' and stock_scope.us_entry_paused(store, config, o['symbol']):
+                cancel();continue
+            if o['side']=='BUY' and stock_scope.enabled(config) and (not plan or json.loads(plan['payload_json']).get('scope_version') != stock_scope.FEATURE):
+                cancel();continue
             if o['side'] == 'BUY' and (pending(store) or halted(store) or buy_blocker(store,config,at,json.loads(plan['payload_json']) if plan else {}) or eligibility(store, dict(plan) if plan else None, selected.get(o['symbol']), at)):
                 cancel();continue
             q = latest(store, o['symbol'], at)
@@ -269,9 +280,12 @@ def tick(store, config, at=None, fetch_quotes=True):
     from .investment_policy import seed
     from .global_market import refresh
     from .global_research import active_plan
-    at = normalize_time(at or now());seed(store, at)
+    at = normalize_time(at or now())
+    config = stock_scope.effective_config(store, config)
+    if not stock_scope.enabled(config):seed(store, at)
     selected = targets(store, config, at)
-    market = refresh(store, list(selected)) if fetch_quotes else None
+    quote_options = {'listed_adrs': set(selected)} if stock_scope.enabled(config) else {}
+    market = refresh(store, list(selected), **quote_options) if fetch_quotes and selected else None
     at = normalize_time(now()) if fetch_quotes else at
     fills = settle(store, config, at, selected)
     held = balance(store, at)['positions'];results = []

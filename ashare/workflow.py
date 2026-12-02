@@ -9,7 +9,7 @@ from .research import collect_batch,make_snapshot,study
 from .slots import run_slot,refresh_market
 from .paper import settle,mark_equity
 from .review import run_review
-import re
+from .attempts import subscription_issue
 
 
 @contextmanager
@@ -35,12 +35,19 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
     assert_command(config,command)
     store=Store(config['data_dir'])
     try:
+        from . import manual_windows
+        window_job = None
+        if config.get('manual_stock_scope') and command in manual_windows.WINDOW_COMMANDS:
+            if command=='cycle' and scheduled_at and key==manual_windows.PREFIX+scheduled_at:
+                window_job=store.db.execute("SELECT 1 FROM jobs WHERE id=? AND scheduled_at=? AND kind='cycle' AND status='RUNNING'",(key,scheduled_at)).fetchone()
+            if not window_job:
+                return manual_windows.request(store,config,now(),observe_only=not use_model)
         if role(config)=='research' and command in ('portfolio_strategy','review'):
             from .cloud_sync import pull
             with task_lock(store.root,'cloud-sync',wait_seconds=50):pull(store,config)
         PaperLedger(store).initialize()
         from .investment_policy import enabled,seed
-        if enabled(config):seed(store,now())
+        if enabled(config) and not config.get('manual_stock_scope'):seed(store,now())
         def research_once(sym,selected_batch=None):
             try:
                 packet=make_snapshot(store,config,sym,selected_batch,persist=False)
@@ -80,15 +87,18 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
                 if attempt:online_or_stop(store)
                 result=research_once(sym,selected_batch)
                 if result.get('status')!='DEFERRED':break
-                failure=store.db.execute("SELECT detail FROM data_attempts WHERE symbol=? AND source IN ('research_input','research_analysis','research_pipeline') AND status!='OK' ORDER BY id DESC LIMIT 1",(sym,)).fetchone()
-                if failure and re.search(r'登录|认证|额度|quota|rate.?limit|usage.?limit|unauthorized',failure[0],re.I):break
+                failure=store.db.execute("SELECT source,detail FROM data_attempts WHERE symbol=? AND source IN ('research_input','research_analysis','research_pipeline') AND status!='OK' ORDER BY id DESC LIMIT 1",(sym,)).fetchone()
+                if failure and subscription_issue(failure['source'],failure['detail']):break
                 # A fresh snapshot creates a new auditable study. The prior DRAFT stays
                 # intact; failed reads never advance learning or supersede valid plans.
             return {**result,'attempts':attempt+1}
         scope='collection' if command in ('collect','cycle') else command
         with task_lock(store.root,scope):
-            if command in ('collect','cycle'):
-                if command=='cycle' and config.get('industry_enabled'):
+            scoped_cycle = bool(window_job)
+            if scoped_cycle:
+                result=manual_windows.run(store,config,key,research_stock)
+            elif command in ('collect','cycle'):
+                if command=='cycle' and config.get('industry_enabled') and not config.get('manual_stock_scope'):
                     from .industry_research import run as discover,policy as industry_policy
                     limits=industry_policy(config);deadline=time.monotonic()+limits['company_seconds']
                     discover(store,{**config,'model_enabled':config.get('model_enabled') and use_model},key,deadline=time.monotonic()+limits['discovery_seconds'])
@@ -144,7 +154,7 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
                             store.db.execute('UPDATE batches SET status=?,finished_at=? WHERE id=?',(state,now(),bid))
                         result=research_stock(symbol,bid)
                     elif need['action']=='research':result=research_stock(symbol)
-                    else:result={'status':'NEEDS_INPUT','reason':need['why']}
+                    else:result={'status':need['state'],'reason':need['why']}
             elif command=='industry_research':
                 from .industry_research import run as discover
                 result=discover(store,{**config,'model_enabled':config.get('model_enabled') and use_model},key)
@@ -160,7 +170,7 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
             elif command=='dynamic_cycle':
                 from .dynamic import cycle
                 result=cycle(store,config,end)
-                if enabled(config) and config.get('scheduler_enabled'):
+                if enabled(config) and config.get('scheduler_enabled') and not config.get('manual_stock_scope'):
                     changed=store.db.execute("SELECT max(created_at) FROM macro_events WHERE created_at>(SELECT coalesce(max(created_at),'') FROM global_plans)").fetchone()[0]
                     pending=store.db.execute("SELECT 1 FROM jobs WHERE kind='global_research' AND status IN ('PENDING','RUNNING')").fetchone()
                     if changed and not pending:
@@ -177,7 +187,7 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
                     result['operating_predictions']=evaluate(store,now())
             elif command=='weekly_report':
                 from .weekly import weekly_report
-                result=weekly_report(store,config)
+                result=weekly_report(store,config,window_end=end)
             elif command=='digest':
                 from .digest import write as write_digest
                 from .calendar import local
@@ -205,7 +215,7 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
                 from .universe import reconcile
                 reconcile(store,config,now())
             changed=[]
-            if command in ('cycle','research','repair','dynamic_cycle','global_research','industry_research'):
+            if not scoped_cycle and command in ('cycle','research','repair','dynamic_cycle','global_research','industry_research'):
                 from .portfolio_strategy import request,changed_keys,enabled as portfolio_enabled
                 # Only a real change in some candidate's research re-runs the portfolio and pauses its buys.
                 changed=changed_keys(store,config,now()) if portfolio_enabled(config) else ['*']

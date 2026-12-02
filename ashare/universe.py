@@ -1,6 +1,7 @@
 """One membership query for discovery, company research, portfolio and execution."""
 import json
 import re
+from . import stock_scope
 from .storage import now, digest, normalize_time
 from .research_only import symbols as research_only_symbols
 
@@ -12,6 +13,9 @@ def fingerprint(member):
 
 
 def membership(store,config,at=None):
+    config = stock_scope.effective_config(store, config)
+    if stock_scope.enabled(config):
+        return stock_scope.members(store, config)
     at=normalize_time(at or now())
     research_only=research_only_symbols(store,config)
     if config.get('deployment_role')=='cloud':
@@ -64,14 +68,21 @@ def membership(store,config,at=None):
 
 
 def company_targets(store,config,at=None):
+    config = stock_scope.effective_config(store, config)
     at=at or now()
+    if stock_scope.enabled(config):
+        selected = stock_scope.a_share_symbols(store, config, at)
+        return [row for row in membership(store, config, at) if row['symbol'] in selected]
     if not config.get('industry_enabled'):
         return membership(store,config,at)
     return [i for i in membership(store,config,at) if re.fullmatch(r'(sh|sz)\d{6}',i['symbol']) and (i['membership']=='CORE' or i['buy_eligible'] or i.get('protected'))]
 
 
 def permit(store,config,symbol,at):
+    config = stock_scope.effective_config(store, config)
     if symbol in research_only_symbols(store,config):return False
+    if stock_scope.enabled(config):
+        return stock_scope.allows_entry(config, 'global' if symbol.startswith('US:') else 'watchlist', symbol, store)
     if not config.get('industry_enabled'):return symbol in {w['symbol'] for w in config['watchlist']}
     m=next((m for m in membership(store,config,at) if m['symbol']==symbol),None)
     return bool(m and m['buy_eligible'] and (not m.get('review_at') or at<m['review_at'] or m['membership']=='CORE'))
@@ -98,6 +109,10 @@ def reconcile(store,config,at):
 def publication(store,config,completed,until):
     members=[m for m in membership(store,config,completed) if m['membership']=='CORE' or m['buy_eligible'] or m.get('protected')]
     only=sorted(research_only_symbols(store,config))
+    if stock_scope.enabled(config):
+        return {'version': stock_scope.FEATURE, 'as_of': completed, 'valid_until': until,
+                'core': sorted(stock_scope.a_share_symbols(store, config) | stock_scope.us_symbols(config)),
+                'research_only': only, 'members': members}
     return {'version':'research_membership_v2' if only else 'industry_v1','as_of':completed,'valid_until':until,'core':sorted(w['symbol'] for w in config['watchlist']),
             'research_only':only,'members':members}
 
@@ -105,9 +120,12 @@ def publication(store,config,completed,until):
 def validate_publication(store,config,body,items,completed,until):
     research_only=research_only_symbols(store,config)
     expected_version='research_membership_v2' if research_only else 'industry_v1'
+    if stock_scope.enabled(config):expected_version=stock_scope.FEATURE
     if not isinstance(body,dict) or body.get('version')!=expected_version or body.get('as_of')!=completed or body.get('valid_until')!=until:raise ValueError('名单版本或授权时间不匹配')
     if body.get('research_only',[])!=sorted(research_only):raise ValueError('只研究名单配置不一致')
-    if body.get('core')!=sorted(w['symbol'] for w in config['watchlist']):raise ValueError('固定名单配置不一致')
+    configured_core = stock_scope.a_share_symbols(store, config)
+    if stock_scope.enabled(config):configured_core |= stock_scope.us_symbols(config)
+    if body.get('core')!=sorted(configured_core):raise ValueError('固定名单配置不一致')
     rows=body.get('members')
     if not isinstance(rows,list) or len(rows)>100:raise ValueError('名单数量错误')
     members={m['symbol']:m for m in rows}
@@ -119,6 +137,8 @@ def validate_publication(store,config,body,items,completed,until):
         if m['membership']!=('CORE' if symbol in core else 'DYNAMIC') or type(m['buy_eligible']) is not bool:raise ValueError('名单归属或资格错误')
         if (research_only and 'research_only' not in m or type(m.get('research_only',False)) is not bool
                 or m.get('research_only',False)!=(symbol in research_only) or m.get('research_only') and m['buy_eligible']):raise ValueError('只研究名单资格错误')
+        if stock_scope.enabled(config) and m['buy_eligible'] != (symbol in core and symbol not in research_only):
+            raise ValueError('固定名单权限不相符')
         if m.get('protected') and symbol not in protected:raise ValueError('保护对象与云端敞口不一致')
         if m['buy_eligible'] and symbol not in core and (m['tier'] not in ('FOCUS','ACTIVE') or not m.get('hypothesis_ids') or not m.get('review_at') or m['review_at']<=completed):raise ValueError('动态名单缺少有效研究依据')
         if not m['buy_eligible'] and symbol not in core and symbol not in protected:raise ValueError('无资格无敞口的对象不能进入执行名单')
@@ -128,6 +148,12 @@ def validate_publication(store,config,body,items,completed,until):
     capacity=min(policy(config)['active_limit'],40-len(core)-4)
     if len(dynamic-protected)>max(0,capacity-len(protected-core-{'GOLD','SILVER','BTC','ETH'})):raise ValueError('动态名单超出共享额度')
     for d in items:
+        if stock_scope.enabled(config) and not stock_scope.allows_entry(config, d['route'], d['symbol']):
+            if d['symbol'] not in protected or d['action']=='ALLOW' or d.get('can_increase'):
+                raise ValueError('非手工名单或历史线路只能管理既有敞口')
+        if (stock_scope.enabled(config) and d['action']=='ALLOW' and d['route']=='global'
+                and not stock_scope.allows_entry(config, 'global', d['symbol'], store)):
+            raise ValueError('同一美股份额类别已有待处理敞口')
         if d['symbol'] in ('GOLD','SILVER','BTC','ETH'):continue
         m=members.get(d['symbol'])
         if d['action']=='ALLOW' and (not m or not m['buy_eligible'] or d.get('membership_token')!=m['fingerprint']):raise ValueError('名单未授权新增买入')

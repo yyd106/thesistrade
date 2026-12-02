@@ -25,7 +25,12 @@ def allocate(store,items,at,config=None):
  p=policy(config);at=normalize_time(at);clock=datetime.fromisoformat(at)
  original={w['symbol'] for w in (config or {}).get('watchlist',[])};protected=protected_assets(store)
  from .investment_policy import enabled,FIXED,MAX_ASSETS,admitted_kind
- bounded=enabled(config or {});fixed=set(FIXED) if bounded else set()
+ scoped=(config or {}).get('manual_stock_scope',False)
+ if scoped:
+  from .stock_scope import a_share_symbols, us_symbols
+  original=a_share_symbols(store,config,at) | us_symbols(config)
+  items=[i for i in items if i['asset'] in original]
+ bounded=enabled(config or {});fixed=set(FIXED) if bounded and not scoped else set()
  if bounded:p={**p,'active_limit':max(0,min(p['active_limit'],MAX_ASSETS-len(original|fixed))), 'total_limit':MAX_ASSETS,'fixed_count':len(fixed)}
  previous={r['asset']:json.loads(r['payload_json']) for r in store.db.execute('SELECT * FROM macro_watch_state WHERE changed_at<=?',(at,))}
  official={'美联储','欧洲央行','英国央行','日本央行','EIA能源资讯','联合国新闻','商务部新闻'}
@@ -99,7 +104,8 @@ def allocate(store,items,at,config=None):
 
 def reconcile(store,config,at):
  from .observation import all_items
- allocation=allocate(store,all_items(store,at),at,config)
+ allocation=allocate(store,all_items(store,at,config),at,config)
+ if config.get('manual_stock_scope'):return allocation
  with store.db:
   for item in allocation['items']+allocation['archived_items']:
    # Industry research also supplies targets without a macro event. Register only

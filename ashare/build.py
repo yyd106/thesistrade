@@ -35,7 +35,7 @@ def code_fingerprint():
     """Hash of the program itself (prompts live in code), independent of git availability."""
     root = Path(__file__).resolve().parent
     h = hashlib.sha256()
-    for path in sorted(list(root.rglob('*.py')) + list((root / 'data').glob('*.json'))):
+    for path in sorted([*root.rglob('*.py'), *(root / 'data').glob('*.json'), *root.glob('macos_pdf_ocr.js')]):
         if '__pycache__' in path.parts:
             continue
         h.update(str(path.relative_to(root)).encode() + b'\0' + path.read_bytes() + b'\0')
@@ -47,6 +47,10 @@ def config_fingerprint(config):
     selected = {k: config.get(k) for k in STRATEGY_KEYS}
     selected['sec_source_ready'] = availability(config) == 'READY'
     selected['watchlist'] = sorted((i['symbol'], i.get('research_only', False)) for i in config.get('watchlist', []))
+    if config.get('manual_stock_scope') is True:
+        selected['manual_stock_scope'] = True
+        selected['manual_us_stocks'] = sorted((i['symbol'], i['name']) for i in config.get('manual_us_stocks', []))
+        selected['manual_a_names'] = sorted((i['symbol'], i['name']) for i in config['watchlist'])
     return _sha(selected)[:12]
 
 
@@ -148,7 +152,7 @@ def behavior_code_fingerprint(root=None):
     """
     root = Path(root) if root is not None else Path(__file__).resolve().parent
     h = hashlib.sha256()
-    paths = sorted(list(root.rglob('*.py')) + list((root / 'data').rglob('*.json')))
+    paths = sorted([*root.rglob('*.py'), *(root / 'data').rglob('*.json'), *root.glob('macos_pdf_ocr.js')])
     for path in paths:
         name = path.relative_to(root).as_posix()
         if '__pycache__' in path.parts or name in DISPLAY_ONLY_MODULES:

@@ -16,6 +16,7 @@ def coverage(store,cycle,domain,source,start,status,detail):
 
 
 def collect(store,config,cycle,domain,deadline,fetch_fn=None):
+    if config.get('manual_stock_scope'):return
     from .industry_research import policy
     limits=policy(config)
     fetch=fetch_fn or sources.fetch;start=now();end=datetime.fromisoformat(start).date();begin=end-timedelta(days=limits['lookback_days'])

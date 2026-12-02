@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS signal_scores(
 CREATE TABLE IF NOT EXISTS shadow_evaluations(
  id TEXT PRIMARY KEY, method TEXT NOT NULL, computed_at TEXT NOT NULL,
  payload_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS shadow_method_time ON shadow_evaluations(method,computed_at);
 CREATE TABLE IF NOT EXISTS shadow_days_v2(
  run_id TEXT NOT NULL, book TEXT NOT NULL, day TEXT NOT NULL, payload_json TEXT NOT NULL,
  PRIMARY KEY(run_id,book,day));

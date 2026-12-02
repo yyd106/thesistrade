@@ -29,6 +29,7 @@ def same_event(a,b):
  return len(a['body'])>=60 and len(b['body'])>=60 and overlap(a['title_bits'],b['title_bits'])>=.82 and overlap(a['body_bits'],b['body_bits'])>=.92
 
 def prepare(store,start,end,at,config=None,candidate_limit=4):
+ if (config or {}).get('manual_stock_scope'):return []
  from .macro import topics
  limit=policy(config)['news_queue_limit'];end=normalize_time(end);at=normalize_time(at)
  screening_policy=news_policy(config);trials={r['input_hash']:dict(r) for r in store.db.execute('SELECT * FROM macro_triage_attempts')}

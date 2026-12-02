@@ -18,7 +18,7 @@ from .storage import now, digest, normalize_time
 SH = ZoneInfo("Asia/Shanghai")
 ALLOWED_HOSTS = {"qt.gtimg.cn", "web.ifzq.gtimg.cn", "www.cninfo.com.cn", "static.cninfo.com.cn", "www.csrc.gov.cn", "www.sse.com.cn",
                  "www.sec.gov", "data.sec.gov", "search.ccgp.gov.cn", "www.ccgp.gov.cn", "news.un.org", "www.mofcom.gov.cn", "datacenter-web.eastmoney.com", "data.eastmoney.com",
-                 "push2his.eastmoney.com", "money.finance.sina.com.cn"}
+                 "push2his.eastmoney.com", "money.finance.sina.com.cn", "news.google.com", "vip.stock.finance.sina.com.cn"}
 
 
 def check_url(url):
@@ -197,7 +197,10 @@ def _eastmoney_raw(symbol, fqt=0):
     secid = ('1' if symbol.startswith('sh') else '0') + '.' + symbol[2:]
     raw = fetch(f"https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&klt=101&fqt={fqt}"
                 "&lmt=90&end=20500101&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56", max_bytes=2000000)
-    klines = (json.loads(raw).get('data') or {}).get('klines')
+    data = json.loads(raw).get('data') or {}
+    if data.get('code') != symbol[2:] or str(data.get('market')) != secid.split('.')[0]:
+        raise ValueError('东方财富日线返回的证券代码或交易所不符')
+    klines = data.get('klines')
     if not isinstance(klines, list) or not klines:
         raise ValueError('东方财富日线结构变化')
     bars = [b.split(',')[:6] for b in klines]
@@ -417,7 +420,7 @@ def collect_history(store, run_id, symbol,config=None):
     summary['qfq_source'] = qfq_source
     from . import market_context
     try:
-        summary['market_context']=market_context.assemble(store,config or {},run_id,symbol,raw,cutoff)
+        summary['market_context']=market_context.collect_context(store,config or {},run_id,symbol,raw,cutoff,qfq_source)
         store.check(run_id,'market_comparison',symbol,'PARTIAL' if summary['market_context']['缺口'] else 'OK',
             '；'.join(summary['market_context']['缺口']) or '量价、宽基指数与业务参考股对照已核验')
     except Exception as exc:
@@ -444,13 +447,16 @@ def stock_catalog(store):
     return obj["stockList"]
 
 
-def pdf_pages(raw):
+def pdf_pages(raw, *, allow_ocr=False):
     if not raw.startswith(b"%PDF"):
         raise ValueError("响应并非PDF")
     from pypdf import PdfReader
     reader = PdfReader(io.BytesIO(raw))
     if len(reader.pages) > 500:
         raise ValueError("PDF超过500页，需分批导入")
+    if allow_ocr:
+        from .pdf_ocr import announcement_pages
+        return announcement_pages(reader, raw)
     pages = [(i + 1, p.extract_text() or "") for i, p in enumerate(reader.pages)]
     if sum(len(t.strip()) for _, t in pages) < 80:
         raise ValueError("PDF文字不足，需OCR；未将扫描件视为已读")
@@ -481,6 +487,8 @@ def collect_announcements(store, run_id, item, config, catalog):
         for a in batch:
             if a.get("secCode") != code:
                 raise ValueError("公告返回了其他证券，拒绝关联")
+            # Only the local plan lookup can attach a historical document identity.
+            a.pop('_backfill_id', None)
         announcements.extend(batch)
         if not data["hasMore"]:
             complete = True
@@ -506,15 +514,28 @@ def collect_announcements(store, run_id, item, config, catalog):
             raw = fetch(url)
             path = store.raw(raw, ".pdf")
             # Revalidate bytes each collection, but skip expensive extraction if unchanged.
-            existing = store.db.execute("SELECT 1 FROM documents WHERE url=? AND kind='company_report' AND raw_path=?", (url, path)).fetchone()
-            if existing:
+            family = digest(url + '|' + symbol + '|company_report')[:24]
+            latest = store.db.execute(
+                "SELECT d.raw_path FROM document_meta m JOIN documents d ON d.id=m.doc_id "
+                "WHERE m.family_id=? ORDER BY m.ready_at DESC,d.rowid DESC LIMIT 1", (family,)).fetchone()
+            if latest and latest['raw_path'] == path:
                 store.record_attempt('cninfo_pdf',symbol,'OK',resource_key=url,title=a['announcementTitle'],run_id=run_id)
                 continue
-            pages = pdf_pages(raw)
+            pages = pdf_pages(raw, allow_ocr=True)
             published = datetime.fromtimestamp(a["announcementTime"] / 1000, timezone.utc).isoformat()
-            store.add_document(symbol=symbol, kind="company_report", title=html.unescape(re.sub(r"<[^>]*>", "", a["announcementTitle"])),
-                               source="cninfo", url=url, published_at=published, time_precision="date", pages=pages,
-                               raw_path=path, quality="pdf_text_layout_unverified", cloud_allowed=True)
+            title = html.unescape(re.sub(r"<[^>]*>", "", a["announcementTitle"]))
+            with store.db:
+                if '_backfill_id' in a:
+                    # Fetch and extraction can take time. Bind a historical recovery to the
+                    # still-authorized metadata and plan when actually storing the body.
+                    if not store.db.in_transaction:
+                        store.db.execute('BEGIN IMMEDIATE')
+                    if a not in historical_announcements(store, symbol):
+                        raise ValueError("原公告或计划已变化，跳过旧版本补取")
+                    title = a["announcementTitle"]  # already normalized at catalog ingestion
+                store.add_document(symbol=symbol, kind="company_report", title=title,
+                                   source="cninfo", url=url, published_at=published, time_precision="date", pages=pages,
+                                   raw_path=path, quality=getattr(pages, "quality", "pdf_text_layout_unverified"), cloud_allowed=True)
             downloaded += 1
             store.record_attempt('cninfo_pdf',symbol,'OK',resource_key=url,title=a['announcementTitle'],run_id=run_id)
         except Exception as e:
@@ -527,25 +548,75 @@ def collect_announcements(store, run_id, item, config, catalog):
         store.record_attempt('cninfo_pdf',symbol,'OK',run_id=run_id)
 
 
+def historical_announcements(store, symbol):
+    """Only the current plan's unread, still-public issuer catalog records lacking a body."""
+    from .materiality import document_policy
+    stamp = now()
+    rows = store.db.execute("""
+        SELECT d.id,d.symbol,d.title,d.url,d.kind,d.published_at
+        FROM plans p JOIN json_each(p.payload_json,'$.blockers') b
+        JOIN documents d ON d.id=substr(b.value,length('UNREAD_DOCUMENT:')+1)
+        JOIN document_meta m ON m.doc_id=d.id
+        WHERE p.symbol=? AND p.status='ACTIVE' AND p.activated_at<=?
+          AND substr(b.value,1,length('UNREAD_DOCUMENT:'))='UNREAD_DOCUMENT:'
+          AND d.symbol=p.symbol AND d.kind='announcement_metadata' AND d.source='cninfo'
+          AND d.cloud_allowed=1 AND d.available_at<=? AND m.ready_at<=?
+          AND d.id=(SELECT m2.doc_id FROM document_meta m2 JOIN documents d2 ON d2.id=m2.doc_id
+                    WHERE m2.family_id=m.family_id ORDER BY m2.ready_at DESC,d2.rowid DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM documents body WHERE body.symbol=d.symbol
+                          AND body.url=d.url AND body.kind='company_report')
+        """, (symbol, stamp, stamp, stamp))
+    result = []
+    for doc in rows:
+        if not document_policy(doc)['required'] or not re.fullmatch(
+                r'https://static\.cninfo\.com\.cn/finalpage/\d{4}-\d{2}-\d{2}/\d+\.(?i:pdf)', doc['url']):
+            continue
+        published = datetime.fromisoformat(doc['published_at'])
+        result.append({'announcementTitle': doc['title'], 'adjunctUrl': doc['url'],
+                       'announcementTime': round(published.timestamp()*1000), '_backfill_id': doc['id']})
+    return result
+
+
 def select_announcements(store, announcements, symbol, config):
     from .materiality import classify
     limit=config['pdf_downloads_per_stock']
     if not limit:return []
     stamp=datetime.fromisoformat(now());missing=[];recheck=[];failed=[]
-    for a in announcements:
+    seen_urls = set()
+    historical = []
+    latest_attempt = None
+    for a in [*announcements, *historical_announcements(store, symbol)]:
         url=urllib.parse.urljoin('https://static.cninfo.com.cn/',a['adjunctUrl'])
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
         body=store.db.execute("SELECT 1 FROM documents WHERE symbol=? AND url=? AND kind='company_report'",(symbol,url)).fetchone()
-        last=store.db.execute("SELECT status,checked_at FROM data_attempts WHERE source='cninfo_pdf' AND symbol=? AND resource_key=? ORDER BY checked_at DESC,id DESC LIMIT 1",(symbol,url)).fetchone()
+        last=store.db.execute("SELECT id,run_id,status,checked_at FROM data_attempts WHERE source='cninfo_pdf' AND symbol=? AND resource_key=? ORDER BY checked_at DESC,id DESC LIMIT 1",(symbol,url)).fetchone()
+        if last and (latest_attempt is None or last['id'] > latest_attempt['id']):
+            latest_attempt = last
         entry=(a,url,last)
-        if not body:missing.append(entry)
+        if '_backfill_id' in a:historical.append(entry)
+        elif not body:missing.append(entry)
         elif last and last['status']!='OK':failed.append(entry)
         elif not last or (stamp-datetime.fromisoformat(last['checked_at'])).total_seconds()>=config.get('document_recheck_hours',24)*3600:recheck.append(entry)
     def priority(e):
         a,_,last=e
         # At equal importance, unattempted items precede retries so one failed URL cannot starve the queue.
         return (classify(a['announcementTitle'])['priority'],bool(last and last['status']!='OK'),-a['announcementTime'])
-    selected=sorted(missing,key=priority)[:limit]
-    selected+=sorted(failed,key=priority)[:max(0,limit-len(selected))]
+    regular = sorted(missing,key=priority) + sorted(failed,key=priority)
+    selected = regular[:limit]
+    if historical:
+        # Oldest attempt first. A permanent failure must not pin this lane. Share the
+        # existing budget; with a single slot, yield to the current catalog after a retry.
+        historical.sort(key=lambda entry: (entry[2]['id'] if entry[2] else 0, entry[1]))
+        used_last_run = any(
+            last and (last['id'] == latest_attempt['id'] or
+                      last['run_id'] and last['run_id'] == latest_attempt['run_id'])
+            for _, _, last in historical
+        )
+        reserved = 0 if limit == 1 and regular and used_last_run else 1
+        selected = regular[:limit-reserved]
+        selected.extend(historical[:limit-len(selected)])
     # Separate revision budget guarantees revision checks even while a backlog remains.
     revisions=sorted(recheck,key=lambda e:e[2]['checked_at'] if e[2] else '')[:config.get('pdf_revision_checks_per_stock',1)]
     return [e[0] for e in selected+revisions]

@@ -96,6 +96,10 @@ def guest_status(value):
     schedule = value.get('schedule') or {}
     result['schedule'] = {**_pick(schedule, 'review execution_mode'),
                           **{key: [v for v in schedule.get(key, []) if isinstance(v, str)] for key in ('collection', 'slots')}}
+    if schedule.get('manual_stock_scope') is True:
+        result['schedule'].update(manual_stock_scope=True,
+            rest_collection=[v for v in schedule.get('rest_collection', []) if isinstance(v,str)],
+            manual_us_stocks=[_pick(row, 'symbol name') for row in schedule.get('manual_us_stocks', [])])
     result['fixed_watchlist'] = [_pick(row, 'symbol name') for row in value.get('fixed_watchlist', [])]
     result['watchlist'] = [stock_result(row) for row in value.get('watchlist', []) if not is_archived(row)]
     observation = value.get('observation') or {}

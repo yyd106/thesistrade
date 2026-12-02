@@ -141,6 +141,9 @@ def review_packet(store, config, at):
 
 
 def macro_packet(store, config, at):
+    if config.get('manual_stock_scope'):
+        return {'items': [], 'followup_items': [], 'history_items': [], 'archived_items': [],
+                'scope': '手工股票新闻显示在各公司名下'}
     from .macro import view
     original = view(store, at, config)
     keys = ('items','archived_items','followup_items','history_items','library','window_hours','window_start','window_end',
@@ -244,7 +247,7 @@ def receive(store, packet, at):
             'generated_at': latest['generated_at'], 'content_hash': latest['content_hash']}}
 
 
-def apply(store, cache):
+def apply(store, cache, config=None):
     """Overlay independent summaries only when at least as recent as old paths."""
     packet = value(store, STATE)
     if not packet:
@@ -267,7 +270,7 @@ def apply(store, cache):
         cache['reviews'] = copy.deepcopy(packet['reviews'])
     current_macro = (cache.get('dynamic') or {}).get('global') or {}
     macro_at = valid((current_macro.get('library') or {}).get('as_of') or current_macro.get('window_end'))
-    if at >= macro_at:
+    if at >= macro_at and not (config or {}).get('manual_stock_scope'):
         cache.setdefault('dynamic', {})['global'] = copy.deepcopy(packet['macro'])
     cache['page_display_sync'] = {'generated_at': at, 'content_hash': packet['content_hash']}
     return cache

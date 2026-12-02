@@ -136,6 +136,7 @@ def validate(result,batch):
  return result
 
 def review(store,config,at,model_fn=None,event_ids=None):
+ if config.get('manual_stock_scope'):return {'reviewed':0,'status':'DISABLED'}
  p=policy(config);at=normalize_time(at)
  if not model_fn and not config.get('model_enabled'):return {'reviewed':0,'deferred':'模型未启用'}
  if store.db.execute("SELECT 1 FROM jobs WHERE kind IN ('cycle','research','repair') AND status='RUNNING' LIMIT 1").fetchone():return {'reviewed':0,'deferred':'原观察栏研究优先，影响评估等待下一轮'}

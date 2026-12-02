@@ -1,8 +1,10 @@
 """Trader-facing language and outstanding data failures; raw audit records stay intact."""
 import re
+from .attempts import attempt_outcome, subscription_issue
 
 
 SOURCE_NAMES = {
+    'eastmoney_daily':'东方财富备用日线','sina_daily':'新浪备用日线',
     'financials':'公司财务底稿','financial_statement':'财务报表','market_comparison':'量价与市场对照','comparison_series':'业务参考行情',
     'external_news':'外部新闻采集','external_news_list':'行业与国际消息目录','external_news_article':'行业与国际消息正文',
     'un_news':'联合国国际新闻','mofcom_news':'商务部贸易与产业消息',
@@ -35,12 +37,31 @@ IMPACTS = {
 }
 
 
-def failure_reason(detail):
+def ocr_issue(source, detail):
+    # The automatic engine only processes official announcement PDFs. Legacy records
+    # saying "needs OCR" describe the document, not the state of the engine.
+    if source == 'cninfo_pdf':
+        if any(phrase in detail for phrase in ('当前系统无本机中文识别后端','本机OCR引擎或渲染失败','本机OCR返回无效',
+                'OCR行结构异常','OCR文字或置信度异常','OCR置信度异常','OCR页码不匹配','OCR返回超过容量')):
+            return 'ENGINE'
+        if '本机OCR超时' in detail or '本机PDF OCR超过单份文档时限' in detail:
+            return 'TIMEOUT'
+    if re.search(r'OCR|扫描|文字不足',detail,re.I):
+        return 'DOCUMENT'
+    return None
+
+
+def failure_reason(detail, source=None):
     text=str(detail)
+    issue=ocr_issue(source,text)
+    if issue=='ENGINE':return '本机公告文字识别后端不可用或返回异常。'
+    if issue=='TIMEOUT':return '本机公告文字识别在本次时限内未完成。'
     if re.search(r'nodename|servname|name resolution|getaddrinfo|Name or service not known',text,re.I):return '数据源网址未能解析，网络连接尚未恢复。'
     if re.search(r'timeout|timed out|超时',text,re.I):return '处理超时，尚未完成。'
-    if re.search(r'额度|rate.?limit|usage.?limit|quota',text,re.I):return '研究服务的可用额度暂时不足。'
-    if re.search(r'登录|认证|unauthorized',text,re.I):return '研究服务需要重新登录。'
+    issue=subscription_issue(source,text)
+    if issue=='QUOTA':return '研究服务的可用额度暂时不足。'
+    if issue=='AUTH':return '研究服务需要重新登录。'
+    if re.search(r'登录|认证|unauthorized|额度|rate.?limit|quota',text,re.I):return '来源服务要求认证或限制了本次请求。'
     if re.search(r'OCR|扫描|文字不足',text,re.I):return '文件中的文字暂时无法识别。'
     if re.search(r'KeyError|JSON|解析|结构|字段|格式|Decode|qfqday',text,re.I):return '收到的数据格式无法正确读取。'
     if re.search(r'不足60|日线不足|重复日期|价格无效',text):return '历史价格不完整或存在异常。'
@@ -54,6 +75,7 @@ def failure_reason(detail):
 def failure_help(source, detail, title='', resource='', config=None):
     """Explain recovery without treating every failed fetch as a trading veto."""
     text=str(detail);cfg=config or {}
+    ocr=ocr_issue(source,text)
     action='可在本股票点击“补齐资料并重研”；恢复后仍会逐项检查交易条件。'
     impact='是否阻止买入以当前研究限制为准；不直接禁止已有持仓按规则退出。'
     recovery='按本股票的补取进度处理；成功后自动清除此条记录。'
@@ -69,21 +91,38 @@ def failure_help(source, detail, title='', resource='', config=None):
         recovery='保留已有研究和交易规则；下次对应任务成功后清除此条。'
     elif source in ('research_analysis','research_input','research_pipeline','price_plan'):
         action='本次任务最多尝试'+str(cfg.get('research_attempts',2))+'次；仍失败时查看此处原因，也可手动“继续研究已有资料”。仍有效的旧计划会保留。'
+    elif source in ('eastmoney_daily','sina_daily'):
+        action='系统在采集日线时核对备用行情；可查看同轮其他来源与最终日线结果。'
+        impact='单个备用源的结果仅影响该来源；可用日线以整轮采集和校验结果为准。'
     elif source=='cninfo_pdf':
         from .materiality import classify
         if not classify(title)['required']:impact='一般参考文件，本身不直接阻止买入或卖出。'
         action='可打开原文核对。若来源持续不可用，可下载原始PDF至本地资料收件箱并附来源信息；无需反复下载已有正文。'
     if re.search(r'nodename|servname|name resolution|getaddrinfo|Name or service not known|Connection|URLError|SSL',text,re.I):
         action='先确认浏览器能打开对应来源；可切换手机热点作对照。若网页能打开但后台仍报错，请保留本条错误供排查网络或代理；不需要重新输入证券密码。'
-    elif re.search(r'登录|认证|unauthorized',text,re.I):
+    elif subscription_issue(source,text)=='AUTH':
         action='在本机终端执行 codex login，恢复已有 ChatGPT 订阅登录后再继续研究；不需要购买 API Key。'
         recovery='自动重复研究已暂停，等待登录恢复后手动重试。'
-    elif re.search(r'额度|quota|rate.?limit|usage.?limit',text,re.I):
+    elif subscription_issue(source,text)=='QUOTA':
         action='查看 Codex 的额度恢复时间，恢复后继续研究；仍有效的旧计划与程序止损检查保留。'
         recovery='自动重复研究已暂停，不切换付费 API，也不自动消耗重置额度。'
-    elif re.search(r'OCR|扫描|文字不足',text,re.I):
-        action='从公司或巨潮下载可选择文字的原始PDF；扫描件需要先做文字识别并核对数字，再按收件箱说明导入。'
-    if cfg and not cfg.get('scheduler_enabled',True):recovery='自动运行已暂停；请手动执行对应更新，或在设置中恢复自动运行。'
+    elif re.search(r'登录|认证|unauthorized|额度|rate.?limit|quota',text,re.I):
+        action='等待来源恢复或核对该数据接口的访问条件，下一轮采集会再次检查。'
+    elif ocr=='ENGINE':
+        action='请由程序维护者检查研究端的中文识别后端、渲染和返回结果，用同一份原件验证修复。'
+    elif ocr=='TIMEOUT':
+        action='系统会在后续采集时重试该公告；再次超时可按页检查渲染与耗时。'
+    elif ocr=='DOCUMENT':
+        action='请对照官方原件逐页检查文字并核对数字；可按收件箱说明提供经核验的可读正文和来源。'
+    if cfg.get('manual_stock_scope') and source not in ('tencent_quotes','slot_events','cninfo_stock_catalog','review_analysis'):
+        recovery='恢复研究订阅后在全名单固定研究时段复核。' if subscription_issue(source,text) else '系统按全名单固定研究时段复核。'
+        if '本股票点击' in action or '继续研究已有资料' in action:
+            action='在股票详情查看本次原因和全名单研究窗口的处理进度。'
+    if cfg.get('manual_stock_scope') and not cfg.get('scheduler_enabled',True):
+        recovery='自动调度已暂停，恢复后按固定研究时段处理整份名单。'
+    elif cfg and not cfg.get('scheduler_enabled',True):recovery='自动运行已暂停；请手动执行对应更新，或在设置中恢复自动运行。'
+    if ocr=='ENGINE':
+        recovery='修复本机识别后端后，需对该公告重新识别并核验。'
     url=None
     if resource.startswith('https://'):
         from .sources import check_url
@@ -105,17 +144,17 @@ def outstanding_failures(store, symbol,config=None):
         related_codes={BENCHMARK['symbol'],*(code for code,_ in peers(config,symbol))}
         def relevant(r):
             if r['symbol']!='MARKET':return True
-            if r['source']=='comparison_series':return r['resource_key'] in related_codes
+            if r['source']=='comparison_series':return r['resource_key'].removeprefix('eastmoney:') in related_codes
             if r['source'] in ('external_news_article','news_article'):
                 return relevance(config,symbol,r['title'])!='BACKGROUND'
             return r['source'] not in ('external_news','external_news_list','official_news','un_news','mofcom_news','review_analysis')
         rows=[r for r in rows if relevant(r)]
     # Coverage limits are an explicit gap, not a failed fetch. Historical PARTIAL
     # comparison entries remain in the audit log but belong in the dossier.
-    rows=[r for r in rows if not (r['source'] in ('market_comparison','financials') and r['status']=='PARTIAL')]
+    rows=[r for r in rows if attempt_outcome(r['source'],r['status'])=='FAILURE']
     return [{'key':f"{r['symbol']}:{r['source']}:{r['resource_key']}",
              'label':SOURCE_NAMES.get(r['source'],'资料处理'), 'title':r['title'],
-             'reason':failure_reason(r['detail']), 'impact':IMPACTS.get(r['source'],'相关资料尚不能作为判断依据。'),
+             'reason':failure_reason(r['detail'],r['source']), 'impact':IMPACTS.get(r['source'],'相关资料尚不能作为判断依据。'),
              'last_failed_at':r['checked_at'], 'shared':r['symbol']=='MARKET',
              **failure_help(r['source'],r['detail'],r['title'],r['resource_key'],config)} for r in rows]
 

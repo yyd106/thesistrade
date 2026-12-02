@@ -90,7 +90,11 @@ def view(store, identity=None):
         events = [dict(e) for e in store.db.execute('SELECT at,status,note FROM experiment_events WHERE experiment_id=? ORDER BY id', (r['id'],))]
         result.append({'id': r['id'], 'proposal_id': r['proposal_id'], 'created_at': r['created_at'],
                        'status': events[-1]['status'], 'spec': json.loads(r['spec_json']), 'history': events})
-        from .experiment_runner import summary
+        from .experiment_runner import design_blocker, summary
+        if events[-1]['status'] == 'DESIGNED':
+            reason = design_blocker(result[-1]['spec'])
+            result[-1]['runner_support'] = {
+                'status': 'OBSERVATION_ONLY' if reason else 'SUPPORTED_DESIGN', 'reason': reason}
         execution = summary(store, r['id'])
         if execution:
             result[-1]['execution'] = execution

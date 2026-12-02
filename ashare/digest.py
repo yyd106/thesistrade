@@ -258,9 +258,12 @@ def industry_research(store, a, b, as_of=None):
 
 
 def collection(store, a, b, spans=()):
+    from .attempts import attempt_outcome
     from .presentation import SOURCE_NAMES
     rows = _rows(store, "SELECT source,status,detail,checked_at FROM data_attempts WHERE checked_at>=? AND checked_at<? AND source NOT IN ('research_analysis','review_analysis')", (a, b))
-    failed = [r for r in rows if r['status'] == 'FAILED']
+    # Partial coverage is reported separately. Backup daily feeds also record fetch and validation failures.
+    failed = [r for r in rows if r['status'] == 'FAILED' or
+              (r['source'] in ('eastmoney_daily', 'sina_daily') and attempt_outcome(r['source'], r['status']) == 'FAILURE')]
     online_failed = [r for r in failed if not inside(r['checked_at'], spans)]
     by_source = Counter(r['source'] for r in online_failed)
     network = sum(1 for r in failed if any(e in (r['detail'] or '') for e in NETWORK_ERRORS))

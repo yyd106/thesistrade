@@ -50,6 +50,23 @@ class CapitalWithdrawalTiers(unittest.TestCase):
         self.check_policy('return_rate', [(75_000_000, 60_000_000), (100_000_000, 75_000_000),
                                           (150_000_000, 100_000_000), (200_000_000, 150_000_000)])
 
+    def test_existing_funded_account_in_manual_research_packet(self):
+        from tools.manual_stock_profile import prepare
+
+        self.ledger.initialize()
+        at = now()
+        finance.apply_paper_capital_increase(self.store, self.cfg, at, withdrawal_policy='return_rate')
+        config = pipeline.load_config(Path(__file__).resolve().parents[1] / 'config.example.json',
+                                      configure_model=False)
+        config.update(deployment_role='research', data_dir=str(self.store.root))
+        config.update(prepare(config))
+        account = pipeline.build_packet(self.store, 'manual-window', config, at)['account']
+
+        self.assertEqual((account['paper_initial_cny'], account['threshold_cny'], account['retain_cny']),
+                         (500_000, 750_000, 600_000))
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM paper_flows WHERE kind='SIMULATED_CONTRIBUTION'").fetchone()[0], 1)
+
     def test_without_account_and_incomplete_funding_record(self):
         view = withdrawals.status(self.store, self.cfg)
         self.assertEqual((view['threshold_cents'], view['retain_cents']), (15_000_000, 12_000_000))

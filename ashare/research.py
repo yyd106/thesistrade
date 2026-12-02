@@ -67,6 +67,9 @@ def finish_stock(store,bid,item,on_ready):
 
 def make_snapshot(store,config,symbol,batch_id=None,at=None,persist=True):
     stamp=normalize_time(at or now())
+    from .stock_scope import FEATURE, a_share_symbols, enabled as scoped
+    if scoped(config):
+        if symbol not in a_share_symbols(store, config, stamp):raise ValueError('不在手工A股研究名单')
     if batch_id is None:
         row=store.db.execute('SELECT batch_id FROM batch_stocks WHERE symbol=? AND ready_at<=? ORDER BY ready_at DESC,rowid DESC LIMIT 1',(symbol,stamp)).fetchone()
         batch_id=row[0] if row else None
@@ -79,7 +82,7 @@ def make_snapshot(store,config,symbol,batch_id=None,at=None,persist=True):
     docs,event_links,background=events.routed(store,config,symbol,stamp)
     # Immutable member list includes local-only records; none of their contents goes to the cloud.
     allowed=[d for d in docs if d['cloud_allowed']]
-    read,units,prior,memory_facts=learning.context(store,symbol,stamp,docs)
+    read,units,prior,memory_facts=learning.context(store,symbol,stamp,docs,scope_version=FEATURE if scoped(config) else None)
     cutoff=prior['as_of'] if prior else '0000'
     # A title is not its PDF. Prefer the available full text, otherwise retain the gap.
     by_url={}
@@ -146,7 +149,7 @@ def make_snapshot(store,config,symbol,batch_id=None,at=None,persist=True):
         selected=ids & set(new_ids)
         policy=materiality.document_policy(d)
         coverage.append({'doc_id':d['id'],'title':d['title'],'url':d['url'],'kind':d['kind'],
-            'fulltext':d['kind'] not in ('announcement_metadata','news_brief'),
+            'fulltext':d['kind'] not in ('announcement_metadata','news_brief','stock_news_brief'),
             'critical':d['symbol']==symbol and policy['level'] in ('RISK','CORPORATE_ACTION'),
             'importance':policy['level'],'required':policy['required'],'reason':policy['reason'],
             'required_chunks':len(required[d['id']]),
@@ -161,6 +164,15 @@ def make_snapshot(store,config,symbol,batch_id=None,at=None,persist=True):
         f=store.db.execute('SELECT * FROM market_features WHERE symbol=? AND created_at<=? ORDER BY created_at DESC,rowid DESC LIMIT 1',(symbol,stamp)).fetchone()
         if f:
             latest_feature={**json.loads(f['payload']),'ready_at':f['created_at'],'feature_run_id':f['run_id']}
+            if scoped(config):
+                from .market_context import BENCHMARK, peers
+                required = {code for code,_ in peers(config,symbol)} | {BENCHMARK['symbol']}
+                context = latest_feature.get('market_context') or {}
+                actual = {row.get('symbol') for row in context.get('市场与行业对照',[])}
+                if actual != required:
+                    latest_feature['market_context']={'缺口':['等待按当前指定参考股重建市场对照']}
+                elif len(required)==1 and '尚未配置业务参考股' not in context.get('缺口',[]):
+                    context.setdefault('缺口',[]).append('尚未配置业务参考股')
     from .event_review import evaluate
     from .dividends import supported
     # Shares held at a record date are verified only when the executing ledger credits the dividend.
@@ -195,11 +207,12 @@ def make_snapshot(store,config,symbol,batch_id=None,at=None,persist=True):
             'ready_at':d['ready_at'],'claim_type':d['claim_type'],'cloud_allowed':bool(d['cloud_allowed'])} for d in docs],
         'local_only_document_count':len(docs)-len(allowed),
         'local_only_required_count':sum(materiality.material_document(d) for d in docs if not d['cloud_allowed']),
-        'limitations':['公开来源仅支持研究与模拟','证据检索使用FTS5；自动研究按版本选择增量并沿用有限摘录；未部署语义向量/OCR',
+        'limitations':['公开来源仅支持研究与模拟','证据检索使用FTS5；自动研究按版本选择增量并沿用有限摘录；未部署语义向量；巨潮扫描公告仅在本机逐页识别达到质量要求后纳入',
             '公司披露不等于券商研报；授权研报需导入','公开财务仅通过字段与勾稽核验；PDF布局未人工校验；模拟技术策略不使用估值预测']}
     from .universe import membership
+    if scoped(config):packet['scope_version']=FEATURE
     packet['research_membership']=next((m for m in membership(store,config,stamp) if m['symbol']==symbol),None)
-    if config.get('industry_enabled'):
+    if config.get('industry_enabled') and not config.get('manual_stock_scope'):
         from .industry import context
         packet['industry_hypotheses']=context(store,symbol,stamp)
         for h in packet['industry_hypotheses']:
@@ -380,7 +393,8 @@ def price_plan(packet,config,analysis,model_status,regime_on=False):
                 gaps.append('LOT_EXCEEDS_CAP')
     from .exposure import volatility
     vol20 = volatility([b[2] for b in u.get('bars', [])])
-    return {'vol20_annual_pct':vol20, 'research_membership_token':(member or {}).get('fingerprint'),'research_only':only,'holding_unit':'DAYS','recheck_hours':1,'research_method':'days_cash_v1' if config.get('investment_policy') else 'legacy',
+    scope = {'scope_version':packet['scope_version']} if 'scope_version' in packet else {}
+    return {**scope,'vol20_annual_pct':vol20, 'research_membership_token':(member or {}).get('fingerprint'),'research_only':only,'holding_unit':'DAYS','recheck_hours':1,'research_method':'days_cash_v1' if config.get('investment_policy') else 'legacy',
         'kind':'RESEARCH_ONLY' if only else 'NO_ENTRY' if gaps else 'PAPER_TRADE','strategy_version':config['strategy_version'],
         'event_reviews':packet.get('event_reviews',[]),'corporate_actions':u.get('corporate_actions',[]),
         'trend_ok':bool(ma>slow and close>=slow) if all(type(x) is int and x>0 for x in (ma,slow,close)) else None,
@@ -532,23 +546,45 @@ def reusable(store,config,packet):
     plan=store.db.execute('SELECT * FROM plans WHERE study_id=? ORDER BY activated_at DESC,rowid DESC LIMIT 1',(row['id'],)).fetchone()
     snap=store.db.execute('SELECT packet_json FROM snapshots WHERE id=?',(row['snapshot_id'],)).fetchone()
     if not plan or not snap:return None
-    old=json.loads(plan['payload_json'])
+    old=json.loads(plan['payload_json']); previous_packet=json.loads(snap[0])
+    if (previous_packet.get('retention') or {}).get('status') == 'EXPIRED':
+        return None
+    from .stock_scope import FEATURE, enabled as scoped
+    if scoped(config) and any(item.get('scope_version')!=FEATURE for item in (old,previous_packet,packet)):
+        return None
+    if scoped(config):
+        original_sources = set(previous_packet.get('memory_source_ids', ()))
+        if not original_sources.issubset(prior.get('source_ids', ())):
+            # Learning removed the previous narrative after a source was withdrawn.
+            # Reissuing its original study would restore that narrative.
+            return None
     from .build import info, behavior_matches
     prior_build=old.get('build') or {}
     if 'behavior_identity' in prior_build:
         if not behavior_matches(prior_build['behavior_identity'],config,store):return None
     elif prior_build.get('build_id')!=info(config,store)['build_id']:return None
     def inputs(p):
-        s=(p.get('stocks') or [{}])[0];u=(s.get('features') or {}).get('unadjusted') or {}
-        return encode({'bar':u.get('last_complete_date'),'basis':u.get('basis'),
+        s=(p.get('stocks') or [{}])[0];features=s.get('features') or {};u=features.get('unadjusted') or {}
+        values={'bar':u.get('last_complete_date'),'basis':u.get('basis'),
             'levels':[u.get(k) for k in ('ma20_cents','ma60_cents','close_cents')],
             'actions':u.get('corporate_actions',[]),
             'events':sorted((r['doc_id'],r['status']) for r in p.get('event_reviews',[])),
             'external':sorted(e['doc_id'] for e in p.get('external_events',[])),
             'dossier':[(p.get('company_dossier') or {}).get(k) for k in ('doc_id','status','gaps')],
             'industry':p.get('industry_hypotheses',[]),'membership':(p.get('research_membership') or {}).get('fingerprint'),
-            'guidance':[g['id'] for g in p.get('adopted_guidance',[])]})
-    if inputs(json.loads(snap[0]))!=inputs(packet):return None
+            'guidance':[g['id'] for g in p.get('adopted_guidance',[])]}
+        if scoped(config):
+            context = dict(features.get('market_context') or {})
+            comparisons = context.pop('市场与行业对照', [])
+            context.pop('raw_path', None)
+            receipts = {'原始资料', '获取时间', '来源批次', '使用方式'}
+            context['市场与行业对照'] = [{k:v for k,v in comparison.items() if k not in receipts}
+                                       for comparison in comparisons]
+            values['market_context'] = context
+            values['events'] = [{k:v for k,v in review.items() if k != 'checked_at'}
+                                for review in p.get('event_reviews', [])]
+        return encode(values)
+    if inputs(previous_packet)!=inputs(packet):return None
     return {'study':dict(row),'plan':dict(plan),'model':old.get('model')}
 
 

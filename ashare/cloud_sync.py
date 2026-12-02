@@ -76,6 +76,7 @@ def source_records(store,decisions):
 
 def display_packet(config):
     from .dashboard import status
+    from . import stock_scope
     # Traditional strategy publications must not compute or transport the new
     # page-only observations, including when the peer only understands v1.
     s=status(config,overview=False,page_diagnostics=False)
@@ -92,6 +93,7 @@ def display_packet(config):
             for e in json.loads(row[0] if row else '{}').get('evidence',[]):
                 did=e.get('doc_id');doc=local.db.execute('SELECT * FROM documents WHERE id=?',(did,)).fetchone()
                 if not doc or not doc['cloud_allowed']:continue
+                if stock_scope.enabled(config) and doc['symbol'] != item['symbol']:continue
                 preview=previews.setdefault(did,{k:doc[k] for k in ('id','title','url','source','symbol','published_at','cloud_allowed')})
                 preview['scope']='CITED_EXCERPTS';preview['notice']='研究引用摘录；完整资料保存在本地。'
                 chunks=preview.setdefault('chunks',[])
@@ -153,9 +155,12 @@ def queue_publication(store,config,decision_id):
              'ledger_version':decision.get('remote_ledger_version'),'news_watermark':watermark[0] if watermark else None,
              'active_assets':list({d['symbol'] for d in decision['decisions']}),'display':display}
     from .research_only import symbols as research_only_symbols, FEATURE
-    if config.get('industry_enabled') or research_only_symbols(store,config):
+    from . import stock_scope
+    if stock_scope.enabled(config) or config.get('industry_enabled') or research_only_symbols(store,config):
         required=FEATURE if research_only_symbols(store,config) else 'industry_lists_v1'
+        if stock_scope.enabled(config):required=stock_scope.FEATURE
         if not remote_supports(store,required):raise ValueError('云端尚不支持名单版本，等待云端升级')
+        if stock_scope.enabled(config):payload[stock_scope.FEATURE]=stock_scope.publication(config)
         from .universe import publication
         payload['research_membership']=publication(store,config,row['created_at'],row['valid_until'])
     if remote_supports(store,'exposure_caps_v1') or remote_supports(store,'exposure_caps_v2'):
@@ -194,11 +199,15 @@ def flush(store,config):
         return None
     try:
         answer=request(config,'/api/sync/strategy',payload)
+        if answer.get('bundle_id') != latest['id'] or answer.get('status') not in ('ACCEPTED','ALREADY_RECEIVED'):
+            raise ValueError('云端未确认当前策略版本')
+        acknowledged_at=now()
+        receipt={k:v for k,v in answer.items() if k!='display_hashes'}
+        receipt['acknowledged_at']=acknowledged_at
         with store.db:
             store.db.execute("UPDATE cloud_outbox SET status='SENT',error=NULL WHERE id=?",(latest['id'],))
             store.db.execute("UPDATE cloud_outbox SET status='SUPERSEDED' WHERE status='PENDING' AND created_at<=?",(latest['created_at'],))
-            receipt={k:v for k,v in answer.items() if k!='display_hashes'}
-            put(store,'last_upload',{'at':now(),'bundle_id':latest['id'],'result':receipt})
+            put(store,'last_upload',{'at':acknowledged_at,'bundle_id':latest['id'],'result':receipt})
             if isinstance(answer.get('display_hashes'),dict):put(store,'remote_display_hashes',answer['display_hashes'])
             elif payload.get('display') is not None:put(store,'remote_display_hashes',{})
         json_write(store.root/'workflow/cloud-sync'/latest['id']/'receipt.json',receipt)
@@ -237,7 +246,7 @@ def receive_strategy(store,config,body,at):
     prior=store.db.execute('SELECT * FROM cloud_receipts WHERE sequence=? OR bundle_id=?',(seq,bid)).fetchone()
     if prior:
         if prior['payload_hash']!=hashed:raise ValueError('发布序号冲突')
-        return {'status':'ALREADY_RECEIVED','bundle_id':bid,'completed_at':prior['completed_at']}
+        return {'status':'ALREADY_RECEIVED','bundle_id':bid,'completed_at':prior['completed_at'],'received_at':prior['received_at']}
     if seq<=value(store,'last_sequence',0):raise ValueError('拒绝乱序策略')
     completed=normalize_time(body['completed_at']);age=(datetime.fromisoformat(at)-datetime.fromisoformat(completed)).total_seconds()
     if not 0<=age<43200 or completed<=value(store,'research_completed_at',''):raise ValueError('研究完成时间过期或回退')
@@ -249,16 +258,29 @@ def receive_strategy(store,config,body,at):
     payload=json.loads(decision['payload_json']);items=payload['decisions']
     if not 1<=len(items)<=60 or len({d['key'] for d in items})!=len(items):raise ValueError('策略资产数量或重复项错误')
     if set(body['sources'])!=set(ledger.SUPPORT) or set(body['contracts'])!={d['key'] for d in items}:raise ValueError('策略与研究引用不完整')
+    from . import stock_scope
+    config = stock_scope.validate_incoming(store, config, body)
     allowed=set(w['symbol'] for w in config['watchlist'])
     from .research_only import symbols as research_only_symbols
     research_only=research_only_symbols(store,config)
-    if config.get('industry_enabled') or research_only or body.get('research_membership'):
+    if stock_scope.enabled(config) or config.get('industry_enabled') or research_only or body.get('research_membership'):
         from .universe import validate_publication
         members=validate_publication(store,config,body.get('research_membership'),items,completed,until)
         allowed.update(members)
+    window = payload.get('manual_window')
+    if window is not None:
+        if not stock_scope.enabled(config):raise ValueError('手工股票窗口字段无效')
+        stock_scope.validate_window(window, completed)
+    elif stock_scope.enabled(config):
+        raise ValueError('手工股票发布不能跳过研究窗口')
     for d in items:
+        if (window and window['a_priority'] and d['route']=='global' and d['symbol'].startswith('US:')
+                and (d.get('can_increase') or d['action']=='ALLOW')):
+            raise ValueError('晨间A股优先发布，美股暂不新增买入')
         if d['symbol'] in research_only:raise ValueError('只研究标的不能进入组合交易候选')
         if d['route'] not in ('watchlist','dynamic','global') or d['key']!=d['route']+':'+d['identity']:raise ValueError('交易线路错误')
+        if stock_scope.enabled(config) and d['route'] in ('global','watchlist') and d['identity']!=d['symbol']:
+            raise ValueError('股票线路身份不一致')
         if d['route']=='watchlist' and d['symbol'] not in allowed:raise ValueError('未经配置的自选股')
         from .exposure import symbol_cap_pct
         cap=min(symbol_cap_pct(store,config,at,bundle=incoming_bundle),20 if d['route']=='watchlist' else 5)*100
@@ -288,6 +310,8 @@ def receive_strategy(store,config,body,at):
             from .exposure import buy_blocker
             plan=source(store,d['route'],d['identity'])
             content=json.loads(plan['plan_json'] if d['route']=='dynamic' else plan['payload_json']) if plan else {}
+            if stock_scope.enabled(config) and content.get('scope_version') != stock_scope.FEATURE:
+                raise ValueError('买入须使用手工名单对应的公司研究计划')
             # Validate the incoming mode, including R1/D14/OFF transitions, before publication.
             from .exposure import defensive
             if defensive(incoming_bundle,at):
@@ -297,6 +321,7 @@ def receive_strategy(store,config,body,at):
                 if vol>37:raise ValueError('BEAR_HIGH_VOLATILITY')
     store.db.execute('DELETE FROM cloud_contracts')
     for k,c in body['contracts'].items():store.db.execute('INSERT INTO cloud_contracts VALUES(?,?,?)',(k,completed,canonical(c).decode()))
+    if stock_scope.enabled(config):put(store,stock_scope.FEATURE,body[stock_scope.FEATURE])
     put(store,'active_assets',body['active_assets'])
     if body.get('research_membership'):put(store,'research_membership',body['research_membership'])
     put(store,'exposure_caps',incoming_bundle)
@@ -310,7 +335,7 @@ def receive_strategy(store,config,body,at):
     put(store,'research_completed_at',completed);put(store,'research_received_at',at);put(store,'last_sequence',seq)
     store.db.execute('INSERT INTO cloud_receipts VALUES(?,?,?,?,?)',(seq,bid,at,completed,hashed))
     cancelled=cancel_incompatible_buys(store,config,at,bid)
-    return {'status':'ACCEPTED','bundle_id':bid,'completed_at':completed,'cancelled_buys':cancelled,'ledger_version':ledger.version(store),
+    return {'status':'ACCEPTED','bundle_id':bid,'completed_at':completed,'received_at':at,'cancelled_buys':cancelled,'ledger_version':ledger.version(store),
             'display_hashes':display_hashes}
 
 
@@ -403,7 +428,7 @@ def sync_once(config):
                 if long_enough:
                     from .connectivity import local_network_error,log_interval
                     log_interval(store.root,'offline',offline_since,recovered_at,cause='NETWORK' if local_network_error(failure) else 'CLOUD')
-            if config.get('industry_enabled'):
+            if config.get('industry_enabled') or config.get('manual_stock_scope'):
                 from .portfolio_strategy import changed_keys,request as request_portfolio
                 changed=changed_keys(store,config,now())
                 if changed:

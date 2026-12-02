@@ -101,7 +101,7 @@ def eligibility(store,config,c,at,*,execution=True):
   from .observation import all_items
   from .observation_pool import allocate
   from .cloud_runtime import value
-  current=(set(value(store,'active_assets',[])) if config.get('deployment_role')=='cloud' else {i['asset'] for i in allocate(store,all_items(store,at),at,config)['items']})|{w['symbol'] for w in config['watchlist']}
+  current=(set(value(store,'active_assets',[])) if config.get('deployment_role')=='cloud' else {i['asset'] for i in allocate(store,all_items(store,at,config),at,config)['items']})|{w['symbol'] for w in config['watchlist']}
   if c['symbol'] not in current:block.append('不在40个活跃观察范围，暂不入场')
  from .cloud_runtime import contract
  capsule=contract(store,'dynamic:'+c['id']) if config.get('deployment_role')=='cloud' else None
@@ -229,6 +229,7 @@ def reevaluate(store,config,at):
   with store.db:store.db.execute('UPDATE dynamic_cases SET status=?,plan_json=? WHERE id=?',(state,encode(plan),c['id']))
 
 def cycle(store,config,end=None,model_fn=None,collect_fn=None,impact_model_fn=None,triage_model_fn=None):
+ if config.get('manual_stock_scope'):return {'status':'DISABLED','reason':'只运行手工股票的公司研究'}
  at=now();start,stop=window(end or at)
  rid=digest('dynamic:'+stop+':'+at)[:24]
  with store.db:store.db.execute('INSERT OR REPLACE INTO dynamic_runs VALUES(?,?,?,?,?,?,?)',(rid,start,stop,at,None,'RUNNING','{}'))

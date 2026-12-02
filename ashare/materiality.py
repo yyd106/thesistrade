@@ -29,6 +29,8 @@ def periodic(title):
 
 
 def classify(title, kind='', symbol=None):
+    if kind == 'stock_news_brief':
+        return {'level':'REFERENCE','priority':3,'required':False,'reason':'与公司直接相关的新闻标题，仅作待核线索'}
     if kind in ('financial_data',):
         return {'level':'BASELINE','priority':0,'required':False,'reason':'按报告期维护的财务底稿'}
     compact = re.sub(r'\s+', '', title)

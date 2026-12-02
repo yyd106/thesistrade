@@ -423,16 +423,20 @@ def _run_locked(store, config, at, first, last):
     return {**result, 'days': [] if exists else processed, 'reused': bool(exists)}
 
 
-def status(store):
+def status(store, *, at=None):
+    if at is not None:
+        row = store.db.execute("""SELECT payload_json FROM shadow_evaluations WHERE method=? AND computed_at<=?
+            ORDER BY computed_at DESC,rowid DESC LIMIT 1""", (METHOD, at)).fetchone()
+        return json.loads(row[0]) if row else {'status': 'NOT_RUN', 'method': METHOD}
     row = store.db.execute("""SELECT e.payload_json FROM shadow_evaluations e JOIN service_state s
         ON s.key=? AND e.id=s.value WHERE e.method=?""", (CURRENT_KEY, METHOD)).fetchone()
     return json.loads(row[0]) if row else {'status': 'NOT_RUN', 'method': METHOD}
 
 
-def summary(store, config, since=None):
+def summary(store, config, since=None, *, at=None):
     """Per book: return, drawdown, exposure and closed-trade statistics."""
     result = {}
-    current = status(store)
+    current = status(store, at=at)
     rid = current.get('run_id')
     for book in BOOKS:
         for variant in VARIANTS:
