@@ -270,6 +270,38 @@ assert.doesNotMatch(stockSwitched.node('stock-history').textContent,/买卖依�
 // tab changes the login. Detached buttons and late responses remain inert.
 const privateNotice={id:'private-notice',kind:'DECISION',status:'OPEN',author:'agent',created_at:at,
   title:secret.industry,body:secret.analysis};
+// The signed manual-stock summary can arrive before the cloud scope switches.
+// Also cover a page-display update that arrives before the full dynamic section.
+for(const dynamic of [
+  {...dashboard.dynamic,global:{items:[],followup_items:[],history_items:[],archived_items:[],scope:'手工股票新闻显示在各公司名下'}},
+  {global:{items:[]}},
+]){
+  const h=harness({role:'ADMIN'},'/',{...dashboard,dynamic,notices:[privateNotice]});
+  await h.call('refresh');
+  assert.deepEqual(h.errors,[]);
+  assert.equal(h.evaluate('connected'),true);
+  assert.equal(h.node('notice-dialog').open,true);
+  assert.match(h.node('dynamic-learning').textContent,/宏观统计暂未提供/);
+  const global={items:[],event_count:0,observation_counts:{},news_counts:{PENDING:3}};
+  h.setPayloads({...dashboard,dynamic:{...dashboard.dynamic,global},notices:[privateNotice]},stockDetail);
+  await h.call('refresh');
+  assert.deepEqual(h.errors,[]);
+  assert.match(h.node('dynamic-learning').textContent,/全球宏观事件 0 个/);
+  assert.match(h.node('dynamic-learning').textContent,/优先候选 3 条/);
+}
+// An unrelated renderer may fail even with a valid status and pending decision.
+const brokenPanel=harness({role:'ADMIN'},'/',{...dashboard,notices:[privateNotice]});
+brokenPanel.evaluate("renderWatchlist=()=>{throw Error('watchlist render failed')};");
+await brokenPanel.call('refresh');
+assert.match(brokenPanel.node('service').textContent,/数据已收到，页面显示失败/);
+assert.equal(brokenPanel.node('notice-dialog').open,true);
+assert.equal(brokenPanel.node('notice-title').textContent,privateNotice.title);
+await brokenPanel.node('notice-actions').children[0].listeners.click();
+assert.equal(brokenPanel.evaluate('noticePending'),'APPROVE');
+brokenPanel.setPayloads({...projected.status,notices:[privateNotice]},projected.stock);
+await brokenPanel.call('refresh');
+assert.equal(brokenPanel.node('notice-dialog').open,false);
+assert.equal(brokenPanel.node('notice-body').textContent,'');
 const noticeFields=['notice-body','notice-title','notice-meta','notice-actions','notice-kind','notice-feedback'];
 function assertNoticeCleared(h){
   assert.equal(h.node('notice-dialog').open,false,'A revoked approval modal must close even while busy');
