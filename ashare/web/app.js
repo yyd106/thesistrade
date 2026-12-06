@@ -1333,6 +1333,7 @@ function scheduleSummary(schedule){
 }
 function render(s) {
   syncResearchAccess(s);state=s;connected=true;
+  renderNotice(s);
   const active=s.active_jobs||[],cycle=active.find(j=>['cycle','collect','research'].includes(j.kind));
   $('service').textContent=s.scheduler_enabled?'自动运行中':'自动运行已暂停';$('service').className=s.scheduler_enabled?'':'problem';
   const next=s.next_runs.find(r=>r.kind==='cycle');
@@ -1369,7 +1370,6 @@ function render(s) {
       if(running)feedback(target,...jobMessage(running));else if($(target).classList.contains('pending'))feedback(target,'');
     }
   }
-  renderNotice(s);
   applyResearchVisibility();updateButtons();
 }
 // Notices for Dean: only matters that are his to decide, one at a time, oldest first. Guests never see them.
@@ -2169,9 +2169,11 @@ function drawDynamicCase(box,c){
 }
 function renderDynamic(s){
   if(!canViewResearch())return;
-  const d=s.dynamic;if(!d)return;
+  if(!s.dynamic)return;
+  // The independent macro publication can precede the rest of the dynamic section.
+  const d={items:[],state:{},balance:{},recent_news:[],fills:[],...s.dynamic};
   const active=d.items.filter(c=>['READY','RESEARCH','HOLDING'].includes(c.status)||c.position.qty);
-  $('dynamic-count').textContent='近48小时 · '+(d.global?.library?.current_total??d.global?.items.filter(macroProminent).length??0)+' 个事件';
+  $('dynamic-count').textContent='近48小时 · '+(d.global?.library?.current_total??d.global?.items?.filter(macroProminent).length??0)+' 个事件';
   renderGlobalMacro(d);
   $('dynamic-toggle').textContent=d.enabled?'暂停新闻跟踪':'开启新闻跟踪';
   const job=s.active_jobs?.find(j=>j.kind==='dynamic_cycle')||d.last_run?.status==='RUNNING';
@@ -2338,7 +2340,7 @@ function macroProminent(event){
   return event.screening?.decision==='DEEP'&&!impacts.every(i=>i.materiality?.state==='BACKGROUND');
 }
 function renderGlobalMacro(d){
-  const g=d.global||{items:[],assets:{},markets:[],sources:[],news_counts:{},observation_counts:{},event_count:0};
+  const g={items:[],assets:{},markets:[],sources:[],...d.global};
   renderChanged('macro-screening',g.news_screening,box=>renderNewsScreening(box,g.news_screening));
   const prominent=g.items.filter(macroProminent),asOf=g.library?.as_of||g.window_end,clock=[asOf,Math.floor(Date.now()/3600000)];
   renderChanged('macro-cases',[g.items,g.assets,state?.observation?.membership,g.library?.current_total,clock],box=>{
@@ -2361,10 +2363,14 @@ function renderGlobalMacro(d){
     if(impact){box.append(el('p','独立影响评估 '+impact.assessed+' 项 · 待评估 '+impact.pending+' 项 · 背景资料 '+impact.background+' 项。'));
       box.append(el('p','历史效果检验：'+impact.forward_samples+' 个可用前向样本，'+impact.calibrated_cohorts+' 组达到检验数量。每组至少20例训练及后续10例检验。'+(!impact.calibrated_cohorts?'目前尚未完成历史验证。':''),'subtle'));}
 
-    box.append(el('p','全球宏观事件 '+g.event_count+' 个；已完成前向指标观察 '+(g.observation_counts.FORWARD||0)+' 条，历史事件观察 '+(g.observation_counts.RETROSPECTIVE||0)+' 条。'));
-    box.append(el('p','比较事件前最近观测与之后第3个观测日。国债收益率按基点变化，其余已接入指标按百分比变化；数据有发布延迟，不是交易收益或因果证明。','subtle'));
-    box.append(el('p','优先候选 '+(g.news_counts.PENDING||0)+' 条 · 已合并 '+(g.news_counts.MERGED||0)+' 条重复报道 · 暂存 '+(g.news_counts.DORMANT||0)+' 条 · 过期归档 '+(g.news_counts.EXPIRED||0)+' 条。','subtle'));
-    if(g.news_counts.FAILED)box.append(el('p',g.news_counts.FAILED+' 条宏观新闻分析待重试。','caution'));
+    if(g.event_count!=null&&g.observation_counts){
+      box.append(el('p','全球宏观事件 '+g.event_count+' 个；已完成前向指标观察 '+(g.observation_counts.FORWARD||0)+' 条，历史事件观察 '+(g.observation_counts.RETROSPECTIVE||0)+' 条。'));
+      box.append(el('p','比较事件前最近观测与之后第3个观测日。国债收益率按基点变化，其余已接入指标按百分比变化；数据有发布延迟，不是交易收益或因果证明。','subtle'));
+    }else box.append(el('p','宏观统计暂未提供。','subtle'));
+    if(g.news_counts){
+      box.append(el('p','优先候选 '+(g.news_counts.PENDING||0)+' 条 · 已合并 '+(g.news_counts.MERGED||0)+' 条重复报道 · 暂存 '+(g.news_counts.DORMANT||0)+' 条 · 过期归档 '+(g.news_counts.EXPIRED||0)+' 条。','subtle'));
+      if(g.news_counts.FAILED)box.append(el('p',g.news_counts.FAILED+' 条宏观新闻分析待重试。','caution'));
+    }
   });
   renderChanged('macro-markets',g.markets,box=>{
     box.append(el('h4','历史指标覆盖'));
