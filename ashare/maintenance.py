@@ -21,6 +21,42 @@ def _backup_files(base, recursive=True):
     return [p for p in it if p.is_file() and (p.name.endswith('.sqlite3') or p.name.endswith('.sqlite3.gz'))]
 
 
+DISK_REASONS = {'FREE_SPACE': '磁盘可用空间不足', 'DB_SIZE': '数据库体积超过警戒线',
+                'PROGRAM_BUDGET': '项目存储达到预算警戒线'}
+
+
+def disk_label(disk):
+    reasons = disk.get('warning_reasons')
+    if reasons is None:  # Legacy observations stored rounded values only.
+        limits = disk.get('thresholds') or {}
+        reasons = []
+        if disk.get('budget_pct', 0) >= 90:
+            reasons.append('PROGRAM_BUDGET')
+        if disk.get('free_gb', 0) < limits.get('free_gb', 0):
+            reasons.append('FREE_SPACE')
+        if disk.get('db_gb', 0) > limits.get('db_gb', float('inf')):
+            reasons.append('DB_SIZE')
+    return '、'.join(DISK_REASONS[r] for r in reasons if r in DISK_REASONS) or '存储告警（原因待核实）'
+
+
+def growth_snapshot(store, inv):
+    # Keep only aggregate sizes of known directories, one point per Beijing day.
+    from .calendar import local
+    day = local(inv['generated_at']).date()
+    row = store.db.execute("SELECT value FROM service_state WHERE key='storage_samples'").fetchone()
+    history = json.loads(row[0]) if row else {}
+    sizes = {k: inv['top'].get(k, {}).get('bytes', 0) for k in ('backups','workflow','raw','logs','reports')}
+    sizes['database'] = sum(v['bytes'] for k, v in inv['top'].items() if k.startswith('agent.sqlite3'))
+    sizes['other'] = inv['program_bytes'] - sum(sizes.values())
+    history[day.isoformat()] = sizes
+    history = {d: history[d] for d in sorted(history)[-8:]}
+    store.db.execute("INSERT OR REPLACE INTO service_state VALUES('storage_samples',?)", (json.dumps(history),))
+    base = history.get((day-timedelta(days=7)).isoformat())
+    rank = [{'category': k, 'bytes': v, 'delta_7d_bytes': v-base[k] if base and k in base else None}
+            for k, v in sizes.items()]
+    return sorted(rank, key=lambda r: -r['bytes'])[:4]
+
+
 def disk_status(store, config):
     root = store.root
     usage = shutil.disk_usage(root)
@@ -35,25 +71,32 @@ def disk_status(store, config):
     # The stored census counts the whole program tree (raw/, workflow/, etc.). Fall back to
     # the parts this function already measures when the census is missing or over 48h old.
     program = db + backups
+    leaders = []
     row = store.db.execute("SELECT value FROM service_state WHERE key='storage_inventory'").fetchone()
     if row:
         try:
             inv = json.loads(row[0])
             if abs((datetime.now(timezone.utc) - datetime.fromisoformat(inv['generated_at'])).total_seconds()) <= 48 * 3600:
                 program = inv['program_bytes']
+                leaders = inv.get('largest_categories', [])
         except (KeyError, ValueError, TypeError):
             pass
     budget = config.get('storage_budget_gb', 30)
     budget_pct = round(program / 1e9 / budget * 100, 1)
     free_gb = usage.free / 1e9
-    warning = (free_gb < config.get('disk_free_warn_gb', 10) or db / 1e9 > config.get('db_size_warn_gb', 5)
-               or budget_pct >= 90)
+    reasons = []
+    if free_gb < config.get('disk_free_warn_gb', 10):
+        reasons.append('FREE_SPACE')
+    if db / 1e9 > config.get('db_size_warn_gb', 5):
+        reasons.append('DB_SIZE')
+    if budget_pct >= 90:
+        reasons.append('PROGRAM_BUDGET')
     return {'free_gb': round(free_gb, 1), 'db_gb': round(db / 1e9, 2), 'backups_gb': round(backups / 1e9, 2),
             'backups_hourly_gb': round(hourly / 1e9, 2), 'backups_daily_gb': round(daily / 1e9, 2),
             'backups_manual_gb': round(manual / 1e9, 2),
             'program_gb': round(program / 1e9, 2), 'budget_gb': budget, 'budget_pct': budget_pct,
             'budget_level': 'WARNING' if budget_pct >= 90 else 'NOTICE' if budget_pct >= 70 else 'OK',
-            'warning': bool(warning),
+            'warning': bool(reasons), 'warning_reasons': reasons, 'largest_categories': leaders,
             'thresholds': {'free_gb': config.get('disk_free_warn_gb', 10), 'db_gb': config.get('db_size_warn_gb', 5),
                            'storage_budget_gb': budget}}
 
@@ -393,6 +436,7 @@ def storage_inventory(store, config, at, tables=True, cancel=None):
     if cancel is not None and cancel.is_set():
         return None
     with store.db:
+        inv['largest_categories'] = growth_snapshot(store, inv)
         store.db.execute("INSERT OR REPLACE INTO service_state VALUES('storage_inventory',?)",
                          (json.dumps(inv, ensure_ascii=False),))
     return inv

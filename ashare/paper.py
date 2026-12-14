@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timedelta
 from .calendar import local, phase
 from .finance import PaperLedger
+from .close_valuation import mark
 from .storage import digest, now, normalize_time
 
 OPEN_STATES=('OPEN','PARTIAL','UNKNOWN')
@@ -34,28 +35,7 @@ def positions(store,at):
 
 def account(store,at):
     PaperLedger(store).initialize()
-    a=dict(store.db.execute("SELECT * FROM paper_accounts WHERE id='DEMO_PAPER'").fetchone())
-    p=positions(store,at); market_value=0;complete=True
-    for sym,pos in p.items():
-        q=store.latest_quote(sym,at)
-        pos['mark_cents']=q['price_cents'] if q else None
-        pos['quote_at']=q['observed_at'] if q else None
-        value=pos['qty']*q['price_cents'] if q else pos['cost_cents']
-        pos['market_value_cents']=value;market_value+=value
-        if not q or local(q['observed_at']).date()!=local(at).date():complete=False
-    from .dynamic_paper import balance as dynamic_balance
-    dynamic=dynamic_balance(store,at)
-    from .global_paper import balance as global_balance
-    global_account=global_balance(store,at)
-    orders=[dict(r) for r in store.db.execute("SELECT * FROM paper_orders WHERE status IN ('OPEN','PARTIAL','UNKNOWN')")]+dynamic['orders']+global_account['orders']
-    reserved=sum(o['reserved_cents'] for o in orders if o['side']=='BUY')
-    from .withdrawals import reservation, pending
-    withdrawal=reservation(store)
-    market_value+=dynamic['market_value_cents']+global_account['market_value_cents'];complete=complete and dynamic['valuation_complete'] and global_account['valuation_complete']
-    a.update({'positions':p,'dynamic_positions':dynamic['positions'],'global_positions':global_account['positions'],'orders':orders,'reserved_cents':reserved,'withdrawal_reserved_cents':withdrawal,'withdrawal_pending':pending(store),
-        'available_cents':max(0,a['cash_cents']-reserved-withdrawal),
-        'equity_cents':a['cash_cents']+market_value,'market_value_cents':market_value,'valuation_complete':complete})
-    return a
+    return _account_without_initialize(store,at)
 
 
 def mark_equity(store,at,config=None):
@@ -307,7 +287,7 @@ def _account_without_initialize(store,at):
         q=store.latest_quote(sym,at)
         value=q['price_cents']*pos['qty'] if q else pos['cost_cents']
         pos['market_value_cents']=value;mv+=value
-        if not q or local(q['observed_at']).date()!=local(at).date():complete=False
+        if not mark(pos,q,at):complete=False
     from .dynamic_paper import balance as dynamic_balance
     dynamic=dynamic_balance(store,at)
     from .global_paper import balance as global_balance

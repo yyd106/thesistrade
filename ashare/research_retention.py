@@ -9,7 +9,7 @@ from contextlib import contextmanager, closing, ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .evaluation import SCORE_METHOD
+from .evaluation import SCORE_METHOD, METHOD_SQL, method_params
 from .storage import normalize_time
 
 STATE = 'research_retention_cursor_v1'
@@ -183,8 +183,8 @@ def protected_sources(db, cutoff):
         "SELECT id FROM portfolio_decisions WHERE status='ACTIVE'"))
     by_route = {'watchlist': watch_plans, 'global': protected['global_plans'],
                 'portfolio': protected['portfolio_decisions']}
-    for route, sid in db.execute("""SELECT DISTINCT r.route,r.source_id FROM signal_registry r
-        WHERE NOT EXISTS (SELECT 1 FROM signal_scores s WHERE s.signal_id=r.id AND s.method=?)""", (SCORE_METHOD,)):
+    for route, sid in db.execute(f"""SELECT DISTINCT r.route,r.source_id FROM signal_registry r
+        WHERE NOT EXISTS (SELECT 1 FROM signal_scores s WHERE s.signal_id=r.id AND s.method={METHOD_SQL})""", method_params(SCORE_METHOD)):
         if route in by_route:
             by_route[route].add(sid)
     protected['studies'].update(sid for pid, sid in db.execute('SELECT id,study_id FROM plans')

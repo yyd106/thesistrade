@@ -5,6 +5,7 @@ intact; re-enabling cannot silently create a new cost basis.
 """
 import json
 from decimal import Decimal
+from fractions import Fraction
 
 FEATURE = 'cost_budget_v1'
 
@@ -26,23 +27,28 @@ def active(store, config):
 
 
 def cap_bps(nav, basis):
-    u, b = Decimal(str(nav)), Decimal(str(basis))
-    if not u.is_finite() or not b.is_finite() or b <= 0:
+    try:
+        u, b = Fraction(str(nav)), Fraction(str(basis))
+    except (ValueError, ZeroDivisionError):
+        raise ValueError('COST_UNIT_NAV_INVALID') from None
+    if b <= 0:
         raise ValueError('COST_UNIT_NAV_INVALID')
-    return 0 if u <= 0 else max(0, min(9000, int(Decimal(100000) * (u - Decimal('.9') * b) / u)))
+    return 0 if u <= 0 else max(0, min(9000, (100000 * u - 90000 * b) // u))
 
 
-def updated(previous, result, config, at):
+def updated(previous, result, config, at, *, account=None):
     """Pure transition, called only after portfolio_risk has a complete valuation."""
     from .calendar import local, trading_day
     basis = previous.get('cost_basis', '1')
-    cap = cap_bps(result['unit_nav'], basis)
+    nav = Fraction(*result['unit_nav_ratio']) if result.get('unit_nav_ratio') else Fraction(result['unit_nav'])
+    exact_basis = Fraction(*previous['cost_basis_ratio']) if previous.get('cost_basis_ratio') else Fraction(basis)
+    cap = cap_bps(nav, exact_basis)
     locked = bool(previous.get('cost_locked'))
     d = local(at)
     close = bool(trading_day(d.date()) and d.strftime('%H:%M') >= '15:05')
-    breach = Decimal(result['unit_nav']) <= Decimal('.9') * Decimal(basis)
+    breach = nav * 10 <= exact_basis * 9
     # Test the exact formula, not the rounded-down budget used for integer sizing.
-    trigger = breach or (close and Decimal(result['unit_nav']) * 99 <= Decimal(basis) * 90)
+    trigger = breach or (close and nav * 99 <= exact_basis * 90)
     if locked:
         cap = min(cap, previous.get('cost_cap_bps', cap))
     changed = {**result, 'cost_basis': basis, 'cost_floor': str(Decimal('.9') * Decimal(basis)),
@@ -55,6 +61,11 @@ def updated(previous, result, config, at):
     if close:
         changed['cost_close_cap_bps'] = cap
         changed['cost_close_day'] = d.date().isoformat()
+        if account is not None:
+            changed['cost_close_a_quotes'] = {
+                group: {symbol: {key: pos.get(key) for key in ('quote_id', 'quote_at', 'quote_first_seen_at')}
+                        for symbol, pos in account.get(group, {}).items()}
+                for group in ('positions', 'dynamic_positions')}
     if breach:
         changed['cost_floor_breached'] = True
     return changed
@@ -148,10 +159,10 @@ def execute(store, config, request_id, user, expected_hash, at):
         result = {'status': 'RESET', 'at': at, 'old_basis': risk.get('cost_basis', '1'), 'new_basis': basis,
                   'approval_id': request_id, 'receipt_sha256': digest(approvals.canonical(receipt)),
                   'hard_halted': bool(risk.get('halted'))}
-        risk.update(cost_basis=basis, cost_floor=str(Decimal('.9') * Decimal(basis)), cost_cap_bps=9000,
+        risk.update(cost_basis=basis, cost_basis_ratio=risk['unit_nav_ratio'], cost_floor=str(Decimal('.9') * Decimal(basis)), cost_cap_bps=9000,
                     cost_locked=False, cost_basis_revision=risk.get('cost_basis_revision', 0) + 1,
                     cost_reset=result, cost_floor_breached=False)
-        for key in ('cost_locked_at', 'cost_close_cap_bps', 'cost_close_day'):
+        for key in ('cost_locked_at', 'cost_close_cap_bps', 'cost_close_day', 'cost_close_a_quotes'):
             risk.pop(key, None)
         store.db.execute('UPDATE portfolio_risk SET updated_at=?,payload_json=? WHERE id=?',
                          (at, json.dumps(risk), 'DEMO_PAPER'))

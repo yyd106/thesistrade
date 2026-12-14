@@ -25,7 +25,7 @@ def dimensions(item):
 
 def detail(config,symbol,offset=0):
     from .dashboard import status
-    current=status(config);item=next((x for x in current['watchlist'] if x['symbol']==symbol),None)
+    current=status(config,stock_symbol=symbol);item=next((x for x in current['watchlist'] if x['symbol']==symbol),None)
     store=Store(config['data_dir'])
     try:
         industry=current.get('industry') or {}

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from us_company_fixtures import days_ending, issuer_data, us_bars
 from ashare import global_research, investment_policy, manual_windows, scheduler, us_company, weekly_operations
 from ashare.pipeline import load_config
 from ashare.storage import Store, normalize_time
@@ -32,11 +33,11 @@ class ManualIncrementalTests(unittest.TestCase):
             pages=[(1,body)],raw_path='synthetic',quality='structured_source',cloud_allowed=True)[0]
 
     def seed_issuers(self):
-        bars = [{'date': f'2026-10-{i:02d}','price_micros':80_000_000+i*1_000_000} for i in range(1,25)]
+        bars = us_bars('2026-11-25')
         for symbol in self.symbols:
             with self.store.db:
                 self.store.db.execute('INSERT INTO global_market VALUES(?,?,?)',(symbol,self.at,json.dumps({'status':'OK','bars':bars})))
-            self.add(symbol,'us_financial_data',json.dumps({'status':'READY','financial_taxonomy':'ifrs-full','reporting_currency':'TWD'}))
+            self.add(symbol,'us_financial_data',json.dumps(issuer_data(symbol)))
             self.add(symbol,'company_report','Revenue and cash increased. Future cash flow volatility remains a risk.')
 
     @staticmethod
@@ -161,7 +162,8 @@ class ManualIncrementalTests(unittest.TestCase):
             meta = {'symbol':'NVDA','currency':'USD','regularMarketPrice':100,'regularMarketTime':quote_stamp,
                     'instrumentType':'EQUITY','currentTradingPeriod':{'regular':{'end':int(session_end.timestamp())}}}
             count = 26 if long else 5
-            timestamps = [int((session_end-timedelta(days=i,hours=6)).timestamp()) for i in reversed(range(count))]
+            timestamps = [int(datetime(d.year, d.month, d.day, 10, tzinfo=ny).timestamp())
+                          for d in days_ending('2026-11-04', count)]
             prices = [100-i for i in reversed(range(count))]
             return {'chart':{'result':[{'meta':meta,'timestamp':timestamps,'indicators':{'quote':[{'close':[] if empty[0] else prices}]}}]}}
         def visit(t,history=True):

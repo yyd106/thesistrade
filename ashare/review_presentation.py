@@ -109,8 +109,8 @@ def quote_provenance(store, position, value, known_at):
             matches = [dict(r) for r in store.db.execute('''SELECT first_seen_at,
                 json_extract(payload_json,'$.provider') AS source FROM global_quotes
                 WHERE symbol=? AND observed_at=? AND price_micros=? AND fx_micros=? AND fx_at=?
-                AND first_seen_at<=? ORDER BY first_seen_at DESC LIMIT 1''',
-                (symbol, observed, value['price_micros'], value.get('fx_micros'), value.get('fx_at'), known_at))]
+                AND first_seen_at<=? AND (? IS NULL OR first_seen_at=?) ORDER BY first_seen_at DESC LIMIT 1''',
+                (symbol, observed, value['price_micros'], value.get('fx_micros'), value.get('fx_at'), known_at, seen, seen))]
         elif origin in ('watchlist', 'dynamic') and type(value.get('price_cents')) is int:
             for table in (('quotes', 'dynamic_quotes') if origin == 'dynamic' else ('quotes',)):
                 source_column = 'source' if table == 'quotes' else "'tencent_public_research' AS source"

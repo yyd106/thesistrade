@@ -6,6 +6,7 @@ Every config_ops writer takes the same lock. Out-of-band edits are detected and 
 """
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import stat
@@ -21,6 +22,36 @@ def sha(data):
 
 def encoded(raw):
     return json.dumps(raw, ensure_ascii=False, indent=2).encode('utf-8')
+
+
+def apply_entries(raw, entries):
+    """Keep existing field positions and nested JSON order; append new fields in journal order."""
+    changed = raw.copy()
+    for entry in entries:
+        key = entry['key']
+        if (key in raw) != entry['before_present'] or raw.get(key) != entry['before']:
+            raise ValueError('配置恢复前值不一致；请核对未完成操作')
+        changed[key] = entry['after']
+    return changed
+
+
+def publication_bytes(raw, payload):
+    changed = apply_entries(raw, payload['entries'])
+    after = encoded(changed)
+    if sha(after) == payload['after_sha']:
+        return after
+    # Older intents hashed the caller's insertion order but stored the entries in
+    # sorted order. Only fields absent in the original file can have moved. Try
+    # small legacy changes against the frozen byte digest without guessing values,
+    # rewriting nested objects, or doing unbounded factorial work under the lock.
+    added = [e['key'] for e in payload['entries'] if not e['before_present']]
+    if 'encoding' not in payload and 2 <= len(added) <= 6:
+        existing = {key: changed[key] for key in raw}
+        for order in itertools.islice(itertools.permutations(added), 1, None):
+            candidate = encoded({**existing, **{key: changed[key] for key in order}})
+            if sha(candidate) == payload['after_sha']:
+                return candidate
+    raise ValueError('配置恢复结果与已授权操作不一致')
 
 
 def _sync_directory(path):
@@ -198,15 +229,7 @@ def _finish_transaction(store, path, row):
                 return {'status': 'ABORTED', 'operation_id': operation_id, 'approval_id': approval_id,
                         'changes': [], 'reason': reason, 'requires_new_approval': bool(approval_id)}
             raise ValueError('配置恢复前的有效设置或程序版本已变化；请先核对未完成操作')
-        raw = json.loads(current)
-        for entry in payload['entries']:
-            if (entry['key'] in raw) != entry['before_present'] or raw.get(entry['key']) != entry['before']:
-                raise ValueError('配置恢复前值不一致；请核对未完成操作')
-            raw[entry['key']] = entry['after']
-        after = encoded(raw)
-        if sha(after) != payload['after_sha']:
-            raise ValueError('配置恢复结果与已授权操作不一致')
-        _publish(path, after)
+        _publish(path, publication_bytes(json.loads(current), payload))
     elif current_hash != payload['after_sha']:
         raise ValueError('配置存在未完成操作且文件已被其他修改改变；已停止恢复，未覆盖现有配置')
     log = store.root / 'workflow' / 'changes' / 'config-changes.jsonl'

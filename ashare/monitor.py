@@ -5,8 +5,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from . import sources
-from .calendar import phase
-from .storage import Store, now
+from .calendar import phase, local, trading_day
+from .storage import Store, now, digest
 
 
 def symbols_for(store, config):
@@ -63,6 +63,78 @@ def refresh(config, kind):
     finally:store.close()
 
 
+def _close_window(at):
+    d = local(at)
+    return trading_day(d.date()) and d.strftime('%H:%M') >= '15:05'
+
+
+def refresh_close(config, *, fetch_fn=None, clock=None):
+    """Fetch missing close evidence without waiting for research or a trade.
+
+    Only held symbols are requested. A stale, suspended or absent row cannot
+    promote a reference mark. Each route has its own immutable quote ledger.
+    """
+    from .close_valuation import quality
+    from .dynamic_sources import latest_quote as dynamic_quote
+    clock = clock or now
+    at = clock()
+    if config.get('deployment_role') == 'research' or not _close_window(at):
+        return
+    store = Store(config['data_dir'])
+    try:
+        pending = {}
+        for table, latest in (('paper_lots', store.latest_quote),
+                              ('dynamic_lots', lambda symbol, stamp: dynamic_quote(store, symbol, stamp))):
+            for (symbol,) in store.db.execute('SELECT DISTINCT symbol FROM '+table+' WHERE qty>0'):
+                if quality(latest(symbol, at), at) != 'CLOSE':
+                    pending.setdefault(symbol, set()).add(table)
+        if not pending:
+            return
+        try:
+            raw = (fetch_fn or sources.fetch)('https://qt.gtimg.cn/q=' + ','.join(sorted(pending)), max_bytes=100000)
+            received = clock()  # after I/O, never the scheduler's earlier timestamp
+            path = store.raw(raw, '.txt')
+            failure = None
+        except Exception as exc:
+            received = clock()
+            failure = type(exc).__name__
+        confirmed = {}
+        unavailable = {}
+        for symbol, routes in pending.items():
+            if failure:
+                unavailable[symbol] = failure
+                continue
+            try:
+                row, = sources.parse_quotes(raw, [symbol])
+                if (local(received).date() != local(at).date()
+                        or quality(dict(row, first_seen_at=received), received) != 'CLOSE'):
+                    unavailable[symbol] = 'PENDING_CLOSE'
+                    continue
+            except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                unavailable[symbol] = type(exc).__name__
+                continue
+            quote_id = digest('close:' + json.dumps(row, sort_keys=True))[:24]
+            values = (quote_id, symbol, row['name'], row['price_cents'], row['prev_close_cents'],
+                      row['observed_at'], received)
+            with store.db:
+                if 'paper_lots' in routes:
+                    store.db.execute('INSERT OR IGNORE INTO quotes VALUES(?,?,?,?,?,?,?,?,?)',
+                                     (*values, 'tencent_close', path))
+                if 'dynamic_lots' in routes:
+                    store.db.execute('INSERT OR IGNORE INTO dynamic_quotes VALUES(?,?,?,?,?,?,?,?)', (*values, path))
+            confirmed[symbol] = {'quote_id': quote_id, 'quote_at': row['observed_at'], 'first_seen_at': received}
+        for symbol in pending:
+            store.record_attempt('tencent_close', symbol, 'OK' if symbol in confirmed else 'FAILED',
+                                 unavailable.get(symbol, ''), at=received)
+        state = {'checked_at': received, 'confirmed': confirmed, 'unavailable': unavailable,
+                 'status': 'OK' if not unavailable else 'PARTIAL' if confirmed else 'FAILED'}
+        with store.db:
+            store.db.execute('INSERT OR REPLACE INTO service_state VALUES(?,?)', ('monitor_close', json.dumps(state)))
+        return state
+    finally:
+        store.close()
+
+
 def sweep_health(config):
     """Outside continuous trading: end outage events that went idle and check held stocks' stops while the
     day's minute series is still available. Never raises into the scheduler."""
@@ -105,7 +177,12 @@ class MarketMonitor:
         # the queued stop checks for held stocks.
         if 'health' not in self.pending and stamp>=self.due.get('health',0):
             self.pending['health']=self.pool.submit(sweep_health,dict(config));self.due['health']=stamp+60
-        if not config['background_market_enabled'] or phase(now())!='CONTINUOUS':return
+        if not config['background_market_enabled']:return
+        at=now()
+        if _close_window(at) and 'close' not in self.pending and stamp>=self.due.get('close',0):
+            self.pending['close']=self.pool.submit(refresh_close,dict(config))
+            self.due['close']=stamp+300
+        if phase(at)!='CONTINUOUS':return
         for kind,interval in (('quotes',config['quote_poll_seconds']),('events',config['announcement_poll_seconds'])):
             if kind not in self.pending and stamp>=self.due[kind]:
                 self.pending[kind]=self.pool.submit(refresh,dict(config),kind)

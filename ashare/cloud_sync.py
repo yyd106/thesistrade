@@ -277,6 +277,13 @@ def receive_strategy(store,config,body,at):
         if (window and window['a_priority'] and d['route']=='global' and d['symbol'].startswith('US:')
                 and (d.get('can_increase') or d['action']=='ALLOW')):
             raise ValueError('晨间A股优先发布，美股暂不新增买入')
+        # Duplicate receipts were handled above. Only an explicit rejection can
+        # invalidate a committed publication and trigger a new decision.
+        if window and d['route']=='global' and d['symbol'].startswith('US:') and not window['a_priority']:
+            from .us_calendar import covers_session
+            until_source = d.get('source_valid_until') or ''
+            if until_source <= at or (d['action']=='ALLOW' and not covers_session(at, until_source)):
+                raise ValueError('研究版本已更新或过期，需重新核验美股计划')
         if d['symbol'] in research_only:raise ValueError('只研究标的不能进入组合交易候选')
         if d['route'] not in ('watchlist','dynamic','global') or d['key']!=d['route']+':'+d['identity']:raise ValueError('交易线路错误')
         if stock_scope.enabled(config) and d['route'] in ('global','watchlist') and d['identity']!=d['symbol']:
@@ -392,6 +399,11 @@ def handle(store,config,path,body,at):
         from .notices import receive
         return receive(store,body,at)
     if path=='/api/sync/reviews':
+        if 'research_progress' in body:
+            if set(body) != {'research_progress'}:
+                raise ValueError('研究进度不能混入其他数据')
+            from .research_progress import receive
+            return receive(store,body['research_progress'],at)
         if 'page_display' in body:
             if set(body) != {'page_display'}:
                 raise ValueError('独立展示摘要不能混入账本、策略或监督数据')
@@ -501,6 +513,12 @@ def page_display_once(config,cancel_event=None):
                 if store.db.in_transaction:store.db.rollback()
                 with store.db:put(store,'freshness_sync',{'at':now(),'status':'FAILED','error':str(exc)[:300]})
                 freshness=None
+            try:
+                from .research_progress import deliver as deliver_progress
+                deliver_progress(store, config, cancel_event)
+            except Exception as exc:
+                if store.db.in_transaction:store.db.rollback()
+                with store.db:put(store,'research_progress_sync',{'at':now(),'status':'FAILED','error':type(exc).__name__})
             if not remote_supports(store,FEATURE):return freshness or {'status':'UNCHANGED'}
             result=deliver_page_display(store,config,cancel_event=cancel_event)
             if result is None and cancel_event is not None and cancel_event.is_set():return {'status':'CANCELLED'}

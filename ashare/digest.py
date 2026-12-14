@@ -31,7 +31,7 @@ CHECK_NAMES = {'CHECK_BUY_OUTSIDE_PLAN_BAND': '买入价超出计划区间', 'CH
                'CHECK_BUY_WITHOUT_PORTFOLIO_ALLOW': '无组合授权仍买入', 'CHECK_BUY_WHILE_HALTED': '熔断期间买入',
                'CHECK_SELL_WITHOUT_REASON': '卖出无依据', 'CHECK_LATE_QUOTE_IN_REVIEW': '复盘用到晚到行情', 'CHECK_SYNC_STALE': '云端同步超时',
                'CHECK_OUTBOX_BACKLOG': '待发送策略积压', 'CHECK_MODEL_IDENTITY': '模型与固定配置不一致',
-               'CHECK_RESEARCH_FAILURE_RATE': '研究失败率过高', 'CHECK_DISK_SPACE': '磁盘空间不足'}
+               'CHECK_RESEARCH_FAILURE_RATE': '研究失败率过高', 'CHECK_DISK_SPACE': '存储告警（原因待核实）'}
 DOCUMENT_NAMES = {'announcement': '公告', 'announcement_metadata': '公告目录', 'company_report': '公司报告', 'report': '研报',
                   'financial_data': '财务数据', 'news': '新闻', 'news_brief': '新闻摘要', 'news_index': '新闻索引', 'official_news': '官方新闻'}
 JOB_KIND_NAMES = {'dynamic_cycle': '动态新闻', 'global_research': '全球资产研究', 'portfolio_strategy': '组合决策'}
@@ -278,7 +278,10 @@ def research(store, config, a, b, spans=(), as_of=None):
     names = _names(config)
     studies = _rows(store, 'SELECT symbol,model_status,created_at FROM studies WHERE created_at>=? AND created_at<?', (a, b))
     renewed = _rows(store, "SELECT count(*) n FROM plan_events WHERE at>=? AND at<? AND reason LIKE 'RENEWED:%'", (a, b))
-    failures = _rows(store, "SELECT checked_at FROM data_attempts WHERE checked_at>=? AND checked_at<? AND source='research_analysis' AND status='FAILED'", (a, b))
+    from .weekly_operations import research_receipts
+    receipts = research_receipts(store, a, b)
+    attempts = receipts.pop('attempts')
+    failures = [r for r in attempts if r['status'] == 'FAILED']
     models = Counter()
     stocks = []
     for symbol, name in names.items():
@@ -315,6 +318,8 @@ def research(store, config, a, b, spans=(), as_of=None):
     return {'model_studies': Counter(s['model_status'] for s in studies), 'renewed': renewed[0]['n'] if renewed else 0,
             'studies_offline': sum(1 for s in studies if inside(s['created_at'], spans)),
             'unsuccessful_offline': sum(1 for s in studies if s['model_status'] != 'SUCCEEDED' and inside(s['created_at'], spans)),
+            **receipts, 'research_attempts': len(attempts),
+            'research_attempts_offline': sum(1 for r in attempts if inside(r['checked_at'], spans)),
             'analysis_failures': len(failures), 'analysis_failures_offline': sum(1 for f in failures if inside(f['checked_at'], spans)),
             'models': dict(models), 'stocks': stocks, 'global': global_plans, 'dynamic_new_cases': dict(cases),
             'industry': industry_research(store, a, b, as_of),'trading_gates':trading_gate_counts(store,a,b)}
@@ -445,6 +450,17 @@ def extras_errors(store):
     return {k: e for k in ('quote_health', 'notices', 'withdrawals') if (e := value(store, 'extras_error_' + k))}
 
 
+def check_name(review_result, code):
+    if code in review_result.get('checks_insufficient', ()):
+        if code == 'CHECK_LATE_QUOTE_IN_REVIEW':
+            return '缺少报价或入库时间证据，无法判定是否晚到'
+        if code == 'CHECK_RESEARCH_FAILURE_RATE':
+            return '研究尝试回执无法分类，失败率未知'
+    if code == 'CHECK_DISK_SPACE' and review_result.get('disk_label'):
+        return review_result['disk_label']
+    return CHECK_NAMES.get(code, code)
+
+
 def review(store, a, b):
     rows = _rows(store, 'SELECT r.window_end,r.revision,r.model_status,r.payload_json FROM reviews r WHERE r.window_end>? AND r.window_end<=? '
                  'ORDER BY r.window_end DESC,r.revision DESC LIMIT 1', (a, b))
@@ -453,11 +469,16 @@ def review(store, a, b):
     r = rows[0]
     payload = _json(r['payload_json'], {})
     checks = payload.get('consistency_checks') or []
+    from .maintenance import disk_label
+    disk = next((ex for c in checks if c.get('check')=='CHECK_DISK_SPACE'
+                 for ex in c.get('examples') or [] if isinstance(ex, dict)), None)
     routing = Counter(x.get('to') for x in payload.get('routing') or [])
     return {'status': r['model_status'], 'window_end': r['window_end'], 'revision': r['revision'],
             'summary': ((payload.get('analysis') or {}).get('summary') or payload.get('analysis_error') or '')[:160],
             'checks_passed': sum(1 for c in checks if c.get('status') == 'PASS'), 'checks_total': len(checks),
             'checks_not_applicable': sum(c.get('status') == 'NOT_APPLICABLE' for c in checks),
+            'disk_label': disk_label(disk) if disk else None,
+            'checks_insufficient': [c.get('check') for c in checks if c.get('status') == 'INSUFFICIENT'],
             'checks_failed': [c.get('check') for c in checks if c.get('status') in ('FAIL','INSUFFICIENT','ERROR')], 'routing': dict(routing)}
 
 
@@ -523,10 +544,10 @@ def flags(d, config, today):
         details = {k: v for k, v in industry['failure_kinds'].items() if k in ('VALIDATION', 'MODEL_TIMEOUT', 'OTHER')}
         out.append(f"行业内部步骤有技术错误 {industry['technical_failure_steps']} 次（{_counts(details, INDUSTRY_FAILURE_NAMES)}）；"
                    f"全部行业步骤中有 {industry['partial_steps']} 次保留了部分成果，顶层任务完成不代表内部全部通过")
-    studied = sum(r['model_studies'].values()) - r['studies_offline']
-    unsuccessful = studied + r['studies_offline'] - r['model_studies'].get('SUCCEEDED', 0) - r['unsuccessful_offline']
+    studied = r['research_attempts'] - r['research_attempts_offline']
+    unsuccessful = r['analysis_failures'] - r['analysis_failures_offline']
     if unsuccessful >= 5 and unsuccessful * 10 >= studied:
-        out.append(f"联网期间研究模型调用失败 {unsuccessful} 次（占 {unsuccessful * 100 // max(studied, 1)}%）")
+        out.append(f"联网期间新增研究尝试失败 {unsuccessful} 次（占 {unsuccessful * 100 // max(studied, 1)}%）")
     pinned = config.get('model_name')
     other = [m for m in r['models'] if pinned and m != pinned]
     if other:
@@ -550,7 +571,7 @@ def flags(d, config, today):
         else:
             out.append('当天复盘未成功（' + STATUS_NAMES.get(d['review']['status'], str(d['review']['status'])) + '）')
     if d['review'].get('checks_failed'):
-        out.append('复盘程序检查未通过：' + '、'.join(CHECK_NAMES.get(c, c) for c in d['review']['checks_failed']))
+        out.append('复盘程序检查未通过：' + '、'.join(check_name(d['review'], c) for c in d['review']['checks_failed']))
     if d['execution']['risk'].get('halted'):
         out.append('风控已触发暂停')
     q = d.get('quotes') or EMPTY['quotes']
@@ -580,7 +601,8 @@ EMPTY = {'availability': {'spans': [], 'offline_minutes': 0, 'paused_minutes': 0
          'jobs': {'by_kind': {}, 'longest_minutes': {}, 'failed': [], 'offline_stopped': [], 'long_cycles': [], 'reconnect_recoveries': 0,
                   'as_of': None, 'timing_by_kind': {}},
          'collection': {'attempts': 0, 'failed': 0, 'network_errors': 0, 'attempts_offline': 0, 'failed_offline': 0, 'top_failures': [], 'new_documents': {}},
-         'research': {'model_studies': {}, 'renewed': 0, 'studies_offline': 0, 'unsuccessful_offline': 0, 'analysis_failures': 0,
+         'research': {'research_attempts': 0, 'research_attempts_offline': 0, 'renewal_receipts': 0,
+                      'unclassified_research_receipts': 0, 'model_studies': {}, 'renewed': 0, 'studies_offline': 0, 'unsuccessful_offline': 0, 'analysis_failures': 0,
                       'analysis_failures_offline': 0, 'models': {}, 'stocks': [], 'global': [], 'dynamic_new_cases': {}, 'industry': None},
          'portfolio': {'runs': {}, 'decisions_made': 0, 'latest_at': None, 'jobs': {}, 'job_failure_reasons': {}, 'longest_gap': None,
                        'longest_online_gap': None, 'latest_actions': {}, 'latest_target_bps': 0, 'latest_summary': '',
@@ -773,8 +795,8 @@ def markdown(d):
         L.append('- 联网期间失败最多：' + '、'.join(f"{x['name']} {x['count']}" for x in c['top_failures']) + '。')
     L.append('- 新入库资料：' + _counts(dict(sorted(c['new_documents'].items())), DOCUMENT_NAMES) + '。')
     r = d['research']
-    studies = r['model_studies']
-    L += ['', '## 研究', ''] + _failed(r) + [f"- 模型研究 {sum(studies.values())} 次（成功 {studies.get('SUCCEEDED', 0)}），资料未变沿用结论 {r['renewed']} 次，研究生成失败 {r['analysis_failures']} 次"
+    L += ['', '## 研究', ''] + _failed(r) + [f"- 新增研究尝试 {r['research_attempts']} 次，沿用回执 {r['renewal_receipts']} 条，"
+          f"未分类回执 {r['unclassified_research_receipts']} 条，新增研究失败 {r['analysis_failures']} 次"
           + (f"（其中离线期间 {r['analysis_failures_offline']} 次）" if r['analysis_failures_offline'] else '') + '。'
           + (' 当前计划所用模型：' + '、'.join(f'{m}（{n} 只）' for m, n in r['models'].items()) + '。' if r['models'] else ''), '',
           '| 股票 | 研究结论 | 计划 | 主要限制 | 来源 | 较前日 |', '|---|---|---|---|---|---|']
@@ -876,7 +898,7 @@ def markdown(d):
     else:
         L.append(f"- {_hm(v['window_end'])} 窗口复盘：{STATUS_NAMES.get(v['status'], v['status'])}；程序检查 {v['checks_passed']}/{v['checks_total']} 通过"
                  + f"，{v.get('checks_not_applicable', 0)} 项不适用"
-                 + (f"（未通过：{'、'.join(CHECK_NAMES.get(c, c) for c in v['checks_failed'])}）" if v['checks_failed'] else '') + '；发现去向：'
+                 + (f"（未通过：{'、'.join(check_name(v, c) for c in v['checks_failed'])}）" if v['checks_failed'] else '') + '；发现去向：'
                  + ('、'.join(f"{'工程问题' if k == 'engineering_issue' else '提案草稿' if k == 'proposal_draft' else k} {n}" for k, n in v['routing'].items()) or '无') + '。')
         if v['summary']:
             L.append(f"- 结论：{v['summary']}")
@@ -947,14 +969,14 @@ def rollup(store, config, since, until=None, folder=None, stem=None):
     L = [f'# 运行汇总 {since} 至 {until}（北京时间）', '', '程序根据原始记录生成，不含模型判断；每天的明细见 workflow/digests/<日期>.md。', '',
          '## 逐日概况', '', '“离线 / 停顿”是本机断网和调度停止（睡眠或服务停止）的小时数；“最长间隔”括号里是其中离线或停顿的小时数。', '',
          '总资产已扣除模拟利润提取，不能直接将资产下降当作亏损；资金流和两次估值间的投资损益见每日日报。', '',
-         '| 日期 | 离线 / 停顿 | 抓取失败 | 模型研究 / 沿用 / 失败 | 组合发布 / 最长间隔 | 成交笔数 | 总资产（元） | 复盘 | 需关注 |', '|---|---|---|---|---|---|---|---|---|']
+         '| 日期 | 离线 / 停顿 | 抓取失败 | 研究尝试 / 沿用 / 未分类 / 失败 | 组合发布 / 最长间隔 | 成交笔数 | 总资产（元） | 复盘 | 需关注 |', '|---|---|---|---|---|---|---|---|---|']
     for d in days:
         r, p, e, v = d['research'], d['portfolio'], d['execution'], d['availability']
         trades = sum(f['buy'] + f['sell'] for f in e['fills'].values())
         gap = p.get('longest_gap')
         away = f"{_hours(v['offline_minutes'])}h / {_hours(v['paused_minutes'])}h" if v['offline_minutes'] or v['paused_minutes'] else '—'
         interval = (f"{gap['hours']}h" + (f"（{gap['away_hours']}h）" if gap['away_hours'] else '')) if gap else '—'
-        L.append(f"| {d['day']} | {away} | {d['collection']['failed']}/{d['collection']['attempts']} | {sum(r['model_studies'].values())} / {r['renewed']} / {r['analysis_failures']} | "
+        L.append(f"| {d['day']} | {away} | {d['collection']['failed']}/{d['collection']['attempts']} | {r['research_attempts']} / {r['renewal_receipts']} / {r['unclassified_research_receipts']} / {r['analysis_failures']} | "
                  f"{p['publications'].get('SENT', 0)} / {interval} | {trades} | {_yuan(e['equity_end_cents'])} | "
                  f"{STATUS_NAMES.get(d['review']['status'], d['review']['status'])} | {len(d['flags'])} |")
     L += ['', '## 需要关注（按日期）', '']

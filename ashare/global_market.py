@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import quote as escape
 from .storage import now, normalize_time, digest
 from .investment_policy import FIXED
+from . import us_calendar
 
 SCALE = 100_000_000  # indivisible ledger units per ounce, coin or share
 MICRO = 1_000_000
@@ -88,6 +89,73 @@ def fresh(q, at, max_age=90, fx_max_age=FX_BUY_MAX_AGE):
             and 0 <= (t-datetime.fromisoformat(q['fx_at'])).total_seconds() <= fx_max_age)
 
 
+def us_valuation_ready(q, at):
+    """Use today's NYSE clock, never the session attached to a prior quote."""
+    if not q or q['price_micros'] <= 0 or q['fx_micros'] <= 0:
+        return False
+    try:
+        current = us_calendar.eastern(at)
+        observed = us_calendar.eastern(q['observed_at'])
+        bounds = us_calendar.session_bounds(current.date())
+        if bounds and bounds[0] <= current < bounds[1]:
+            return observed >= bounds[0] and fresh(q, at)
+        close = us_calendar.prior_close(current)
+        # regularMarketTime may be stamped a few seconds after the closing print.
+        return (close <= observed <= close + timedelta(seconds=90)
+                and us_calendar.eastern(q['fx_at']) >= close - timedelta(seconds=FX_BUY_MAX_AGE)
+                and fresh(q, at, max_age=FX_SELL_MAX_AGE, fx_max_age=FX_SELL_MAX_AGE))
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def history_problem(bars, at, *, minimum=20):
+    """Check chronological, contiguous, completed US sessions before any reuse."""
+    if not isinstance(bars, list) or len(bars) < minimum:
+        return '美股完整日线样本不足'
+    try:
+        expected = us_calendar.prior_close(at)
+        for index, bar in enumerate(reversed(bars)):
+            if type(bar['price_micros']) is not int or bar['price_micros'] <= 0:
+                return '美股日线缺少有效收盘价'
+            day = expected.date().isoformat()
+            if bar['date'] != day:
+                return ('美股最后完整交易日应为' + day if index == 0 else
+                        '美股日线日期重复、乱序或存在缺口（应有' + day + '，需核对停牌）')
+            if index + 1 < len(bars):
+                expected = us_calendar.prior_close(expected - timedelta(seconds=1))
+    except (ValueError, TypeError, KeyError):
+        return '美股日线格式或交易日历无法核验'
+    return None
+
+
+def _us_daily(raw, session, current, observed, market_date):
+    """Keep valid spot prices independent of missing or malformed history."""
+    bars = []
+    try:
+        bounds = us_calendar.session_bounds(market_date)
+        # Ignore the in-progress bar. For a same-day completed session require
+        # both the independent NYSE close and the provider's regular close.
+        completed = (bounds and session.get('end') == bounds[1].timestamp()
+                     and current >= bounds[1] and datetime.fromisoformat(observed) >= bounds[1])
+        timestamps = raw.get('timestamp') or []
+        closes = raw['indicators']['quote'][0].get('close') or []
+        if len(timestamps) != len(closes):
+            return [], '美股日线日期和收盘价数量不一致'
+        for ts, close in zip(timestamps, closes):
+            day = datetime.fromtimestamp(ts, us_calendar.NY).date().isoformat()
+            if day > market_date:
+                return [], '美股日线包含未来日期'
+            if day == market_date and not completed:
+                continue
+            if not close:
+                return [], '美股日线缺少收盘价，需核对停牌'
+            bars.append({'date': day, 'price_micros': micros(close)})
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError, OSError, ArithmeticError):
+        return [], '美股日线格式或交易日历无法核验'
+    # Detect duplicates or disorder before any sorting, truncation or merge.
+    return bars, history_problem(bars, current, minimum=1)
+
+
 def fx_age(q, at):
     return (datetime.fromisoformat(normalize_time(at))-datetime.fromisoformat(q['fx_at'])).total_seconds() if q else None
 
@@ -155,12 +223,14 @@ def refresh(store, symbols, at=None, fetch=get_json, history=False, *, listed_ad
         for symbol in set(listed_adrs).intersection(symbols):
             row = store.db.execute('SELECT payload_json FROM global_market WHERE symbol=?',(symbol,)).fetchone()
             prior = json.loads(row[0]) if row else {}
-            if prior.get('full_history_date')==market_date and len(prior.get('bars',[]))>=20:
+            if (prior.get('full_history_date') == market_date and prior.get('history_status') == 'OK'
+                    and prior.get('history_last_session') and len(prior.get('bars', [])) >= 20):
                 short_history.add(symbol)
 
     def read(symbol):
         try:
             bars = []
+            history_issue = None
             if symbol in ('GOLD', 'SILVER'):
                 url = 'https://api.gold-api.com/price/'+FIXED[symbol]['provider_symbol']
                 raw = fetch(url)
@@ -186,16 +256,8 @@ def refresh(store, symbols, at=None, fetch=get_json, history=False, *, listed_ad
                     raise ValueError('仅接入美元普通股，不接杠杆产品/衍生品')
                 price, observed, provider = micros(meta['regularMarketPrice']), stamp(meta['regularMarketTime']), 'Yahoo Finance chart'
                 session = meta.get('currentTradingPeriod', {}).get('regular', {})
-                # Intraday observations are never daily closes. Include today's
-                # completed session only when the provider identifies its end.
-                end = session.get('end')
-                closed_today = (symbol in listed_adrs and type(end) in (int,float)
-                    and datetime.fromtimestamp(end,ny).date().isoformat()==market_date
-                    and end <= current.timestamp() and end <= datetime.fromisoformat(observed).timestamp())
-                for ts, close in zip(raw.get('timestamp', []), raw['indicators']['quote'][0].get('close', [])):
-                    date = datetime.fromtimestamp(ts, ZoneInfo('America/New_York')).date().isoformat()
-                    if close and (date < market_date or closed_today and date==market_date):
-                        bars.append({'date': date, 'price_micros': micros(close)})
+                if history:
+                    bars, history_issue = _us_daily(raw, session, current, observed, market_date)
             else:
                 raise ValueError('资产不在现货模拟范围')
             if observed > at or fx['at'] > at:
@@ -204,31 +266,42 @@ def refresh(store, symbols, at=None, fetch=get_json, history=False, *, listed_ad
                 if observed > receipt or fx['at'] > receipt:
                     raise ValueError('提供方报价时间在未来')
             return symbol, {'price_micros': price, 'observed_at': observed, 'fx_micros': fx['micros'], 'fx_at': fx['at'],
-                            'provider': provider, 'currency': 'USD', 'session': session, 'bars': sorted(bars, key=lambda b: b['date'])[-60:]}, raw, None
+                            'provider': provider, 'currency': 'USD', 'session': session,
+                            **({'history_issue': history_issue} if history_issue else {}),
+                            'bars': sorted(bars, key=lambda b: b['date'])[-60:]}, raw, None
         except Exception as exc:
             return symbol, None, None, str(exc)[:200]
 
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='spot-data') as pool:
         results = list(pool.map(read, symbols))
     updated = 0
+    history_errors = {}
     for symbol, data, raw, error in results:
         receipt = normalize_time(now())
         old = store.db.execute('SELECT payload_json FROM global_market WHERE symbol=?', (symbol,)).fetchone()
         previous = json.loads(old[0]) if old else {}
         if data:
-            if symbol in listed_adrs:
-                prior_date = previous.get('full_history_date')
+            if symbol.startswith('US:'):
                 if history:
-                    data['history_status'] = 'OK' if data['bars'] else 'MISSING'
-                elif 'history_status' in previous:
-                    data['history_status'] = previous['history_status']
-                if history and data['bars'] and symbol in short_history:
-                    by_date = {b['date']:b for b in previous.get('bars',[])}
-                    by_date.update({b['date']:b for b in data['bars']})
-                    data['bars'] = [by_date[d] for d in sorted(by_date)[-60:]]
-                elif history and len(data['bars']) >= 20:
-                    prior_date = market_date
-                if prior_date:data['full_history_date'] = prior_date
+                    if symbol in short_history and not data.get('history_issue'):
+                        by_date = {b['date']: b for b in previous.get('bars', [])}
+                        by_date.update({b['date']: b for b in data['bars']})
+                        data['bars'] = [by_date[d] for d in sorted(by_date)[-60:]]
+                    issue = data.get('history_issue') or history_problem(data['bars'], at)
+                    data['history_status'] = 'MISSING' if issue else 'OK'
+                    # full_history_date is only the download throttle, never a price date.
+                    data['history_requested_on'] = market_date
+                    data['history_last_session'] = data['bars'][-1]['date'] if data['bars'] else None
+                    data['full_history_date'] = None if issue else market_date
+                    if issue:
+                        history_errors[symbol] = data['history_issue'] = issue
+                        if previous.get('bars'):
+                            data['bars'] = previous['bars']
+                else:
+                    for key in ('history_status', 'history_issue', 'history_requested_on',
+                                'history_last_session', 'full_history_date'):
+                        if key in previous:
+                            data[key] = previous[key]
             if not history or not data['bars']:
                 data['bars'] = previous.get('bars', [])
             if symbol in ('GOLD', 'SILVER'):
@@ -239,7 +312,7 @@ def refresh(store, symbols, at=None, fetch=get_json, history=False, *, listed_ad
                 data['history_basis'] = '本地每日最后现货样本；非交易所日线'
             payload = {**data, 'status': 'OK', 'error': None}
             qid = digest(json.dumps([symbol, data['observed_at'], data['price_micros'], fx]))[:24]
-            quote_data = {k:v for k,v in data.items() if k not in ('bars','full_history_date','history_status')} if symbol in listed_adrs else data
+            quote_data = {k:v for k,v in data.items() if k not in ('bars', 'full_history_date') and not k.startswith('history_')} if symbol in listed_adrs else data
             if symbol not in listed_adrs or not store.db.execute('SELECT 1 FROM global_quotes WHERE id=?',(qid,)).fetchone():
                 path = store.raw(json.dumps(raw, ensure_ascii=False).encode(), '.json')
                 with store.db:
@@ -250,5 +323,6 @@ def refresh(store, symbols, at=None, fetch=get_json, history=False, *, listed_ad
             payload = {**previous, 'status': 'FAILED', 'error': error}
         with store.db:
             store.db.execute('INSERT OR REPLACE INTO global_market VALUES(?,?,?)', (symbol, receipt, json.dumps(payload, ensure_ascii=False)))
-    return {'status': 'SUCCEEDED' if updated == len(results) and not fx_error else 'PARTIAL', 'updated': updated,
-            'errors': {s: error for s, _, _, error in results if error}, 'fx_error': fx_error}
+    return {'status': 'SUCCEEDED' if updated == len(results) and not fx_error and not history_errors else 'PARTIAL',
+            'updated': updated, 'errors': {s: error for s, _, _, error in results if error}, 'fx_error': fx_error,
+            **({'history_errors': history_errors} if history_errors else {})}

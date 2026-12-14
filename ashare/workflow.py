@@ -84,9 +84,12 @@ def execute(config,command,*,use_model=True,key=None,batch_id=None,symbol=None,s
             result=None
             for attempt in range(config.get('research_attempts',2) if use_model else 1):
                 # A retry while offline only burns another model timeout.
-                if attempt:online_or_stop(store)
+                if attempt:
+                    if window_job and not manual_windows.can_start(scheduled_at, now()):
+                        raise manual_windows.WindowEnded('重试前研究窗口已过')
+                    online_or_stop(store)
                 result=research_once(sym,selected_batch)
-                if result.get('status')!='DEFERRED':break
+                if result.get('status')!='DEFERRED' or result.get('failure_code')=='MODEL_ROUTING_UNAVAILABLE':break
                 failure=store.db.execute("SELECT source,detail FROM data_attempts WHERE symbol=? AND source IN ('research_input','research_analysis','research_pipeline') AND status!='OK' ORDER BY id DESC LIMIT 1",(sym,)).fetchone()
                 if failure and subscription_issue(failure['source'],failure['detail']):break
                 # A fresh snapshot creates a new auditable study. The prior DRAFT stays

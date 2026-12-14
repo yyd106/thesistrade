@@ -69,6 +69,8 @@ def collect(store, run_id, config, on_ready=None):
     from .connectivity import check as online_or_stop
     import time
     targets=company_targets(store,config)
+    if on_ready and config.get('manual_stock_scope') and config.get('_manual_completed_symbols'):
+        targets = [t for t in targets if t['symbol'] not in config['_manual_completed_symbols']]
     if config.get('industry_enabled'):
         targets=sorted(targets,key=lambda i:(not i.get('protected'),store.db.execute("SELECT coalesce(max(ready_at),'') FROM batch_stocks WHERE symbol=?",(i['symbol'],)).fetchone()[0],i['symbol']))
     for item in targets:

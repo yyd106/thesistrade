@@ -6,6 +6,7 @@ from unittest.mock import patch
 import test_cloud_sync as cloud_fixtures
 import test_execution_safety as safety
 import test_investment_policy as investments
+from us_company_fixtures import issuer_data, us_bars
 from ashare import cloud_runtime, dynamic_paper, global_market, global_paper, global_research, paper, stock_scope, universe
 
 OTHER = {'symbol': 'sz000001', 'name': '另一家公司'}
@@ -109,14 +110,14 @@ class ManualStockScopeTests(unittest.TestCase):
         cfg = dict(case.cfg, manual_stock_scope=True, manual_us_stocks=[US], industry_enabled=False,
                    sec_enabled=True, sec_contact_email='test@example.com', model_enabled=True)
         symbol = US['symbol']
-        bars = [{'date': f'2026-08-{d:02d}', 'price_micros': 80_000_000 + d * 1_000_000} for d in range(1, 25)]
+        bars = us_bars('2026-09-22')
         with case.store.db:
             case.store.db.execute('INSERT INTO global_market VALUES(?,?,?)', (symbol, case.at, json.dumps({'status': 'OK', 'bars': bars})))
         def no_model(*args):
             self.fail('缺少公司证据时应记录WAIT')
         first = global_research.run(case.store, cfg, case.at, model_fn=no_model, fetch_quotes=False)
         self.assertEqual([(p['symbol'], p['kind']) for p in first['plans']], [(symbol, 'WAIT')])
-        for kind, body in [('us_financial_data', json.dumps({'status': 'READY', 'metrics': {}, 'documents': []})),
+        for kind, body in [('us_financial_data', json.dumps(issuer_data(symbol))),
                            ('company_report', 'Company revenue and cash from continuing operations increased. Material uncertainty remains.')]:
             doc_id, _ = case.store.add_document(symbol=symbol, kind=kind, title=kind, source='SEC',
                 url='https://example.test/'+kind, published_at=case.at, first_seen_at=case.at, ready_at=case.at,
@@ -193,6 +194,12 @@ class ManualStockScopeTests(unittest.TestCase):
         mirrored = case.transact(lambda:cloud_ledger.export_ledger(case.cloud, {}, case.later(12)))
         cloud_ledger.import_ledger(case.store, case.cfg, mirrored)
         noon = publish(case.later(7220), manual_windows.PREFIX + case.later(7200), False)
+        expired = copy.deepcopy(noon)
+        data = json.loads(expired['decision']['payload_json'])
+        next(d for d in data['decisions'] if d['symbol']==symbol)['source_valid_until'] = case.later(7220)
+        expired['decision']['payload_json'] = json.dumps(data)
+        with self.assertRaisesRegex(ValueError, '过期'):
+            case.receive(expired, case.later(7220))
         self.assertEqual(case.receive(noon, case.later(7220))['status'], 'ACCEPTED')
         q = quote(case.cloud, case.later(7221))
         reopened = global_paper.submit(case.cloud, case.cloud_cfg, symbol, 'BUY', q, old_plan, item, case.later(7221))

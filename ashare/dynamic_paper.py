@@ -8,6 +8,7 @@ from datetime import datetime,timedelta
 from .calendar import local,phase,trading_day
 from .storage import normalize_time,digest,now
 from .dynamic_sources import latest_quote
+from .close_valuation import mark
 
 OPEN="('OPEN','PARTIAL','UNKNOWN')"
 
@@ -23,9 +24,9 @@ def balance(store,at):
  p=positions(store,at);mv=0;complete=True
  for sym,v in p.items():
   q=latest_quote(store,sym,at);value=v['qty']*q['price_cents'] if q else v['cost_cents']
-  v.update(market_value_cents=value,mark_cents=q['price_cents'] if q else None,quote_at=q['observed_at'] if q else None)
+  v['market_value_cents']=value
   mv+=value
-  if not q or local(q['observed_at']).date()!=local(at).date():complete=False
+  if not mark(v,q,at):complete=False
  orders=[{**dict(r),'origin':'dynamic'} for r in store.db.execute('SELECT * FROM dynamic_orders WHERE status IN '+OPEN)]
  return {'positions':p,'orders':orders,'market_value_cents':mv,'valuation_complete':complete,
          'reserved_cents':sum(o['reserved_cents'] for o in orders if o['side']=='BUY')}

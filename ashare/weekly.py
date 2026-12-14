@@ -32,7 +32,8 @@ def _pct(bps):
 
 
 def collect(store, config, at=None, days=7, *, window_end=None):
-    from .evaluation import comparisons, registry_counts, SCORE_METHOD
+    from .evaluation import comparisons, registry_counts, SCORE_METHOD, METHOD_SQL, method_params
+    from .us_score_windows import audit as us_window_audit
     from .shadow import summary, status as shadow_status
     from .governance import issues, proposals
     from .maintenance import disk_status
@@ -51,6 +52,7 @@ def collect(store, config, at=None, days=7, *, window_end=None):
         'SELECT 1 FROM jobs WHERE id>=? AND id<? LIMIT 1', (PREFIX + since, PREFIX + end)
     ).fetchone() is not None
     week_start = local(since).date().isoformat()
+    batch = shadow_status(store, at=end)
     builds = [json.loads(r[0]) | {'first_seen_at': r[1]} for r in store.db.execute(
         'SELECT payload_json,first_seen_at FROM builds WHERE first_seen_at>=? AND first_seen_at<? ORDER BY first_seen_at', (since, end))]
     events = activity(store, since, end)
@@ -61,9 +63,16 @@ def collect(store, config, at=None, days=7, *, window_end=None):
     return {'generated_at': at, 'state_observed_at': now(), 'window': {'from': since, 'to': end}, 'horizon_days': config.get('evaluation_horizon_days', 20),
             'quick_diagnostics': diagnostic_view(store),
             'selfcheck': selfcheck_status(store),
-            'registry': {'counts': registry_counts(store, at=end), 'all_time': comparisons(store, config, at=end), 'scored_this_week': store.db.execute(
-                "SELECT count(*) FROM signal_scores WHERE method=? AND status='SCORED' AND scored_at>=? AND scored_at<?", (SCORE_METHOD, since, end)).fetchone()[0]},
-            'shadow': {'status': shadow_status(store, at=end), 'all_time': summary(store, config, at=end), 'this_week': summary(store, config, week_start, at=end)},
+            'registry': {'counts': registry_counts(store, at=end), 'all_time': comparisons(store, config, at=end),
+                         'us_window_audit': us_window_audit(store, end),
+                         'scored_this_week': store.db.execute(f"""SELECT count(*) FROM signal_registry r
+                             JOIN signal_scores s ON s.signal_id=r.id AND s.method={METHOD_SQL}
+                             WHERE s.status='SCORED' AND s.scored_at>=? AND s.scored_at<?""",
+                             (*method_params(SCORE_METHOD), since, end)).fetchone()[0]},
+            'shadow': {'status': batch, 'all_time': summary(store, config, batch=batch),
+                       'this_week': summary(store, config, week_start, batch=batch),
+                       'funded': {'all_time': summary(store, config, batch=batch, funded=True),
+                                  'this_week': summary(store, config, week_start, batch=batch, funded=True)}},
             'builds_this_week': builds,
             'model_usage': {'attempts': events['attempts'], 'portfolio_runs': portfolio_runs, 'research_renewals_without_model': renewed},
             'operations': {'sources_and_steps': events['sources_and_steps'], 'unclassified_research_receipts': events['unclassified_research_receipts'],
@@ -89,14 +98,33 @@ def closed_proposals(store):
                              for p in proposals(store, 'SUPERSEDED')][:30]}
 
 
+def _shadow_table(books):
+    if not books:
+        return ['暂无可报告区间。']
+    lines = ['| 账本 | 起止 | 期末权益（元） | 累计收益 | 最大回撤 | 平均仓位 | 已平仓笔数 | 胜率 | 平均持有天数 |',
+             '|---|---|---|---|---|---|---|---|---|']
+    labels = {'A': 'A 纯规则', 'B': 'B 规则+研究资格', 'C': 'C 规则+研究+组合决策', 'D': 'D 规则仓位（模型只否决或下调）'}
+    for name, s in books.items():
+        book, variant = name.split('-')
+        lines.append(f"| {labels[book]}（{variant}） | {s['from']}~{s['to']} | {s['equity_cents'] / 100:,.2f} | {s['return_pct']:+.2f}% | "
+                     f"{s['max_drawdown_pct']}% | {s['avg_exposure_pct']}% | {s['closed_trades']} | {s['win_rate'] if s['win_rate'] is not None else '—'} | "
+                     f"{s['avg_held_days'] if s['avg_held_days'] is not None else '—'} |")
+    return lines
+
+
 def markdown(report, title=None, period='本周'):
     lines = [f"# {title or '周度评估报告'}（{report['window']['from'][:10]} 至 {report['window']['to'][:10]}）", '',
              '本报告由程序生成，不含模型判断。持有期不重叠不等于独立；跨标的重叠窗口按时间簇处理，不足30簇不显示区间。所有比较仍属观察性描述。', '']
     if report.get('state_observed_at'):
         lines += [f"当前运行状态、快诊、自检、提案与磁盘在北京时间 {local(report['state_observed_at']):%Y-%m-%d %H:%M:%S} 读取。"
                   "这些项目反映生成时的现场；重新生成时可能变化。", '']
-    lines += ['## 结论注册表', '', f"评估期限：{report['horizon_days']}个交易日；{period}新完成打分 {report['registry']['scored_this_week']} 条。", '',
-              report['registry']['all_time'].get('notice', '旧版统计口径，仅供历史追溯。'), '',
+    lines += ['## 结论注册表', '', f"评估期限：{report['horizon_days']}个交易日；{period}新完成打分 {report['registry']['scored_this_week']} 条。", '']
+    audit = report['registry'].get('us_window_audit')
+    if audit:
+        lines += [f"美股按交易日锁定评分窗口（{' / '.join(audit['target_methods'])}）。"
+                  f"截至期末，旧版主评分与快诊共核对 {audit['screened']} 条，错窗 {audit['shifted']} 条，"
+                  f"无法判定 {audit['unknown']} 条，仅起止日期相符 {audit['endpoints_match']} 条。旧版记录保留，未纳入新版统计。", '']
+    lines += [report['registry']['all_time'].get('notice', '旧版统计口径，仅供历史追溯。'), '',
               '| 比较项 | 分组 | 每日样本数 | 平均超额 | 不重叠样本数 / 时间簇 | 不重叠平均超额 | 95%聚类近似区间 |', '|---|---|---|---|---|---|---|']
     names = {'trend_filter': '趋势过滤是否有效', 'research_veto': '研究否决是否有效（仅趋势成立样本）',
              'portfolio_allow': '组合放行是否有效（有选择余地的样本）', 'global_stance': '全球资产做多判断是否有效'}
@@ -117,16 +145,25 @@ def markdown(report, title=None, period='本周'):
         from .quick_diagnostics import markdown as diagnostic_markdown
         lines += ['', diagnostic_markdown(report['quick_diagnostics']), '']
     health = report['shadow'].get('status', {})
-    lines += ['', f"对照回放：{health.get('status', 'UNKNOWN')}；已完整计算至 {health.get('through')}；请求至 {health.get('requested_through')}。",
+    lines += ['', f"对照回放：{health.get('status', 'UNKNOWN')}；回放至 {health.get('through') or '未知'}；请求至 {health.get('requested_through') or '未知'}。",
               f"待补数据：{json.dumps(health.get('missing', []), ensure_ascii=False)}", health.get('limitations', '')]
-    lines += ['', '## 对照账本', '', '四本账共用同一套日线价格与费用；“lot”按整手和当前账户规模，“frac”允许零股，用来剔除整手取整的影响。', '',
-              '| 账本 | 起止 | 期末净值（元） | 累计收益 | 最大回撤 | 平均仓位 | 已平仓笔数 | 胜率 | 平均持有天数 |', '|---|---|---|---|---|---|---|---|---|']
-    labels = {'A': 'A 纯规则', 'B': 'B 规则+研究资格', 'C': 'C 规则+研究+组合决策', 'D': 'D 规则仓位（模型只否决或下调）'}
-    for name, s in report['shadow']['all_time'].items():
-        book, variant = name.split('-')
-        lines.append(f"| {labels[book]}（{variant}） | {s['from']}~{s['to']} | {s['equity_cents'] / 100:,.2f} | {s['return_pct']:+.2f}% | "
-                     f"{s['max_drawdown_pct']}% | {s['avg_exposure_pct']}% | {s['closed_trades']} | {s['win_rate'] if s['win_rate'] is not None else '—'} | "
-                     f"{s['avg_held_days'] if s['avg_held_days'] is not None else '—'} |")
+    if report['shadow']['all_time'] and not report['shadow'].get('this_week'):
+        lines += ['本期没有可用的对照回放结果，以下只列历史区间。']
+    lines += ['', '## 对照账本', '', '四本账共用日线价格与费用。lot 按整手，frac 允许零股。', '',
+              f"批次 {health.get('run_id') or '未知'}，生效时间 {health.get('activated_at') or '未知'}。"
+              f"历史名单核验 {health.get('membership', {}).get('status', '未知')}。",
+              '', '### 固定10万元基线', '']
+    lines += _shadow_table(report['shadow']['all_time'])
+    capital = health.get('capital_path', {})
+    lines += ['', '### 模拟账户实际资金流对照', '',
+              '从空仓起算。初始资金、追加和提取按到账后首个开盘计入，收益和回撤按扣除外部资金流影响的单位净值计算。'
+              '仅重放A股，未复制模拟账户的实际成交及其他资产。']
+    if capital.get('run_id'):
+        lines += [f"截至 {local(capital['cutoff_exclusive']):%Y-%m-%d} 开盘前，累计净投入 {capital['net_cents'] / 100:,.2f} 元。"
+                  f"该路径状态 {capital['status']}。", '']
+        lines += _shadow_table(report['shadow'].get('funded', {}).get('all_time', {}))
+    else:
+        lines += [f"证据不足或无法完成资金流对照（{capital.get('reason', 'UNKNOWN')}），不展示收益。"]
     lines += ['', '## 版本变化', '']
     lines += [f"- {b['first_seen_at']}：build {b['build_id']}（代码 {b['code']}，配置 {b['config']}，模型 {b['model']}，采纳规则 {b['guidance']}）" for b in report['builds_this_week']] or [f'- {period}没有新版本上线。']
     usage = report['model_usage']

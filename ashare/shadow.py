@@ -7,27 +7,29 @@ different rule sets, so the contribution of each layer can be measured side by s
   D  C's entries with rule-based sizing: fixed risk per trade over a volatility-based stop;
      the model may only veto (no ALLOW) or reduce (a lower target caps the rule size)
 
-Each book runs twice: with board lot sizes (100 shares, STAR 200) at live account scale, and with
-fractional shares, because at CNY 100,000 lot rounding alone can decide whether a trade happens.
+Each book runs with board lot sizes and with fractional shares, both at a fixed CNY 100,000
+baseline and, where evidenced, with external cash flows from the simulated account.
 Daily bars approximate intraday execution: an entry fills when the day's range touches the band,
 exits fill at the stop or target level, or at the open when the price gaps through it. Opening
 events come first, then intraday double touches assume the stop first. No book places orders.
 A remains a pure mechanical counterfactual even for research-only names. B/C/D
 do not enter from RESEARCH_ONLY plans. Historical plans are never reclassified
-using today's watchlist; this does not change the existing evaluation method.
+using today's watchlist when a membership history is available.
 """
 import json
 from collections import Counter
-from datetime import date, datetime, timedelta
-from .calendar import trading_day, last_completed_day, SH
+from datetime import date, timedelta
+from fractions import Fraction
+from .calendar import trading_day, last_completed_day
+from .shadow_evidence import activate, capital_schedule, opening, opening_lists, window_check
 from .storage import now, normalize_time, digest
 from .paper import fee, lot_rules
 
 BOOKS = ('A', 'B', 'C', 'D')
 VARIANTS = ('lot', 'frac')
 INITIAL_CENTS = 10_000_000
-METHOD = 'opening-evidence-v3'
-CURRENT_KEY = 'shadow_current_v3'
+METHOD = 'opening-evidence-v4'
+CURRENT_KEY = 'shadow_current_v4'
 
 
 def encode(value):
@@ -89,7 +91,7 @@ def plan_at(store, symbol, at):
 def decision_at(store, at, diagnostics=None):
     """Reconstruct the opening authorization, not today's mutable source rows."""
     from .portfolio_strategy import row_token
-    from . import portfolio_history
+    from . import portfolio_history, stock_scope
     row = store.db.execute('SELECT * FROM portfolio_decisions WHERE created_at<? ORDER BY created_at DESC,rowid DESC LIMIT 1', (at,)).fetchone()
     if not row:
         return None
@@ -104,6 +106,7 @@ def decision_at(store, at, diagnostics=None):
         if not key.startswith('watchlist:'):
             continue
         status, reason = 'VERIFIED', None
+        manual = 'manual_window' in payload
         dependencies = {key}
         if row['valid_until'] <= at:
             status, reason = 'INVALIDATED', 'PORTFOLIO_EXPIRED'
@@ -127,6 +130,8 @@ def decision_at(store, at, diagnostics=None):
                     break
                 source, missing = (portfolio_history.source_at(store, history, item, at) if history is not None else
                     portfolio_history.legacy_source_at(store, item['route'], item['identity'], at))
+                if dependency == key and item['route'] == 'watchlist' and source:
+                    manual |= json.loads(source['payload_json']).get('scope_version') == stock_scope.FEATURE
                 if missing:
                     status = 'INVALIDATED' if missing == 'SOURCE_CHANGED_SINCE_DECISION' else 'INSUFFICIENT'
                     reason = missing
@@ -139,10 +144,11 @@ def decision_at(store, at, diagnostics=None):
                 elif row_token(source) != item['source_token']:
                     status, reason = 'INVALIDATED', 'SOURCE_TOKEN_CHANGED'
             if status == 'VERIFIED' and d.get('action') == 'ALLOW' and d.get('membership_token') not in (None, 'legacy'):
-                member = store.db.execute('''SELECT fingerprint FROM industry_memberships
-                    WHERE symbol=? AND at<? ORDER BY at DESC,id DESC LIMIT 1''', (d.get('symbol') or d['identity'], at)).fetchone()
+                member = store.db.execute('''SELECT fingerprint,buy_eligible,membership FROM industry_memberships
+                    WHERE symbol=? AND julianday(at)<julianday(?) ORDER BY julianday(at) DESC,id DESC LIMIT 1''',
+                    (d.get('symbol') or d['identity'], at)).fetchone()
                 token = d.get('membership_token')
-                if member and member[0] != token:
+                if member and (member[0] != token or not member[1] or member[2] != 'CORE'):
                     status, reason = 'INVALIDATED', 'MEMBERSHIP_CHANGED'
                 elif not member and token not in (None, 'legacy'):
                     status, reason = 'INSUFFICIENT', 'MEMBERSHIP_HISTORY_MISSING'
@@ -150,8 +156,15 @@ def decision_at(store, at, diagnostics=None):
                 # Legacy created_at was sampled before taking the publication
                 # write lock. It cannot establish visibility before this open.
                 status, reason = 'INSUFFICIENT', 'LEGACY_PUBLICATION_TIME_UNPROVEN'
+            if status == 'VERIFIED' and d.get('action') == 'ALLOW':
+                if d.get('can_increase') is False:
+                    status, reason = 'INVALIDATED', 'INCREASE_NOT_ALLOWED'
+                elif manual:
+                    status, reason = window_check(payload.get('manual_window'), row['created_at'], at)
         check = {'at': at, 'portfolio_id': row['id'], 'key': key, 'status': status,
                  'reason': reason, 'dependencies': sorted(dependencies)}
+        if manual:
+            check['manual_window'] = payload.get('manual_window')
         if diagnostics is not None:
             diagnostics.append(check)
         if status == 'VERIFIED':
@@ -207,11 +220,14 @@ def days_between(first, last):
     return out
 
 
-def previous_state(store, book, day, run_id):
+def previous_state(store, book, day, run_id, funded=False):
     row = store.db.execute('SELECT payload_json FROM shadow_days_v2 WHERE run_id=? AND book=? AND day<? ORDER BY day DESC LIMIT 1', (run_id, book, day)).fetchone()
     if row:
         state = json.loads(row[0])
-        return {'cash': state['cash'], 'positions': state['positions'], 'peak': state.get('peak', state['equity'])}
+        state.setdefault('peak', state['equity'])
+        return state
+    if funded:
+        return {'cash': 0, 'positions': {}, 'units': [0, 1], 'peak': INITIAL_CENTS}
     return {'cash': INITIAL_CENTS, 'positions': {}, 'peak': INITIAL_CENTS}
 
 
@@ -227,20 +243,41 @@ def quantity(symbol, budget, price, variant):
     return qty if qty >= rules['min_buy'] else 0
 
 
-def run_day(store, config, day, symbols, data, run_id):
-    """Advance every book by one trading day. `data[symbol]` holds that symbol's bars."""
-    morning = normalize_time(day + 'T09:30:00+08:00')
+class ReplayGap(Exception):
+    """Unavailable valuation or cash for an external withdrawal."""
+
+
+def run_day(store, config, day, symbols, data, run_id, receipts=None, evidence=None):
+    """Advance one day. Only the funded path supplies receipts (possibly empty)."""
+    morning = opening(day)
     close_at = normalize_time(day + 'T15:00:00+08:00')
-    decisions = decision_at(store, morning) or {}
+    decisions = (evidence['decisions'] if evidence is not None else decision_at(store, morning)) or {}
+    def morning_plan(symbol):
+        return evidence['plans'][symbol] if evidence is not None else plan_at(store, symbol, morning)
     slip = config['paper_slippage_bps']
     stored = []
     for book in BOOKS:
         for variant in VARIANTS:
             name = book + '-' + variant
-            state = previous_state(store, name, day, run_id)
+            state = previous_state(store, name, day, run_id, funded=receipts is not None)
             cash, positions, trades = state['cash'], state['positions'], []
             opening_symbols = set(positions)
+            for symbol in sorted(opening_symbols):
+                if day not in data.get(symbol, {}):
+                    raise ReplayGap({'day': day, 'symbol': symbol, 'reason': 'MISSING_HELD_BAR'})
             equity_open = cash + sum(q['qty'] * data[s][day][0] for s, q in positions.items())
+            if receipts is not None:
+                # Issue/redeem units at this opening's pre-flow NAV. Overnight
+                # gains still belong to existing units, never to the new cash.
+                units = Fraction(*state['units'])
+                equity_open = round(equity_open)
+                for receipt in receipts:
+                    amount = receipt['amount_cents']
+                    if cash + amount < 0 or equity_open + amount <= 0:
+                        raise ReplayGap({'day': day, 'book': name, 'reason': 'CASH_FLOW_NOT_FEASIBLE'})
+                    units += Fraction(amount) * units / equity_open if units else Fraction(amount)
+                    cash += amount
+                    equity_open += amount
             invested = equity_open - cash
             buy_cash = cash  # No reuse of sales whose intraday time daily bars cannot establish.
 
@@ -261,7 +298,7 @@ def run_day(store, config, day, symbols, data, run_id):
                     continue
                 o, c, h, l = bar
                 sig = indicators(data[symbol], day, config) or {}
-                plan = plan_at(store, symbol, morning) if book != 'A' else None
+                plan = morning_plan(symbol) if book != 'A' else None
                 levels = (plan['payload'].get('levels') if plan else None) or sig.get('levels') or {}
                 cost_stop = int(p['cost_cents'] / p['qty'] * (10000 - config['paper_stop_loss_bps']) / 10000) if p['qty'] else 0
                 stop = p.get('stop_cents') if book == 'D' else max(cost_stop, levels.get('stop_cents', 0))
@@ -305,8 +342,11 @@ def run_day(store, config, day, symbols, data, run_id):
                         continue
                     levels = sig['levels']
                 else:
-                    plan = plan_at(store, symbol, morning)
-                    if not plan or plan['payload'].get('kind') != 'PAPER_TRADE' or not plan['payload'].get('levels'):
+                    if isinstance(symbols, dict) and not symbols[symbol]['buy_eligible']:
+                        continue
+                    plan = morning_plan(symbol)
+                    if (not plan or plan['payload'].get('kind') != 'PAPER_TRADE' or not plan['payload'].get('levels')
+                            or plan['payload'].get('blockers') or plan['payload'].get('research_only')):
                         continue
                     levels = plan['payload']['levels']
                 target_cap = None
@@ -349,11 +389,15 @@ def run_day(store, config, day, symbols, data, run_id):
                 if bar:
                     p['last'] = bar[1]
             equity = cash + sum(int(round(p['qty'] * p['last'])) for p in positions.values())
-            peak = max(state['peak'], equity)
+            nav = round(equity * INITIAL_CENTS / units) if receipts is not None else equity
+            peak = max(state['peak'], nav)
             payload = {'cash': int(cash), 'positions': positions, 'equity': int(equity), 'peak': int(peak),
-                       'drawdown_bps': int((peak - equity) * 10000 // peak) if peak else 0,
+                       'nav': nav, 'drawdown_bps': int((peak - nav) * 10000 // peak) if peak else 0,
                        'exposure_bps': int((equity - cash) * 10000 // equity) if equity else 0,
                        'trades': [t['id'] for t in trades]}
+            if receipts is not None:
+                payload.update(units=[units.numerator, units.denominator],
+                               external_flow_cents=sum(r['amount_cents'] for r in receipts))
             store.db.execute('INSERT INTO shadow_days_v2 VALUES(?,?,?,?)', (run_id, name, day, encode(payload)))
             for t in trades:
                 store.db.execute('INSERT INTO shadow_trades_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?)',
@@ -385,74 +429,146 @@ def run(store, config, at=None):
 
 
 def _run_locked(store, config, at, first, last):
-    symbols = sorted(i['symbol'] for i in config['watchlist'])
+    snapshots, membership = opening_lists(store, config, days_between(first, last))
+    symbols = sorted({s for items in snapshots.values() for s in items})
     data = {s: {d: b for d, b in bars_for(store, s).items() if d <= last} for s in symbols}
     processed, missing = [], []
-    for day in days_between(first, last):
+    for day, names in snapshots.items():
         missing = [{'symbol': s, 'day': day, 'reason': 'MISSING_BAR' if day not in data[s] else 'INSUFFICIENT_HISTORY'}
-                   for s in symbols if day not in data[s] or not indicators(data[s], day, config)]
+                   for s in names if day not in data[s] or not indicators(data[s], day, config)]
         if missing:
             break
         processed.append(day)
-    cutoffs = [normalize_time(d + 'T09:30:00+08:00') for d in processed]
+    evidence = {}
     checks = []
-    evidence = [{'at': t, 'plans': {s: plan_at(store, s, t) for s in symbols}, 'decisions': decision_at(store, t, checks)} for t in cutoffs]
+    for day in processed:
+        cutoff = opening(day)
+        plans = {s: plan_at(store, s, cutoff) for s in symbols}
+        day_checks = []
+        decisions = decision_at(store, cutoff, day_checks)
+        checked = {c['key'] for c in day_checks}
+        for symbol, member in snapshots[day].items():
+            plan = (plans[symbol] or {}).get('payload', {})
+            key = 'watchlist:' + symbol
+            if (key not in checked and member['buy_eligible'] and plan.get('kind') == 'PAPER_TRADE'
+                    and plan.get('levels') and not plan.get('research_only') and not plan.get('blockers')):
+                day_checks.append({'at': cutoff, 'key': key, 'status': 'INSUFFICIENT',
+                                   'reason': 'PORTFOLIO_HISTORY_MISSING' if decisions is None else 'DECISION_ITEM_MISSING'})
+        checks.extend(day_checks)
+        evidence[day] = {'at': cutoff, 'plans': plans, 'decisions': decisions}
+    capital = (capital_schedule(store, processed) if membership['status'] == 'CHECKED' else
+               {'status': 'INSUFFICIENT', 'reason': 'MEMBERSHIP_HISTORY_MISSING'})
+    settings = {k: v for k, v in config.items() if k.startswith(('paper_', 'shadow_'))}
+    rid = digest(encode([METHOD, first, last, snapshots, membership, data, evidence, checks, capital, settings]))[:32]
+    existing = store.db.execute('SELECT payload_json FROM shadow_evaluations WHERE id=?', (rid,)).fetchone()
+    if existing:
+        activate(store, METHOD, CURRENT_KEY, rid, at)
+        return {**json.loads(existing[0]), 'days': [], 'reused': True, 'activated_at': at}
+
+    # A removed symbol needs prices only while a book still owns it. Never
+    # require prices forever, discard a holding, or carry forward a stale mark.
+    for index, day in enumerate(processed):
+        store.db.execute('SAVEPOINT shadow_day')
+        try:
+            run_day(store, config, day, snapshots[day], data, rid, None, evidence[day])
+        except ReplayGap as gap:
+            store.db.execute('ROLLBACK TO shadow_day')
+            missing = [gap.args[0]]
+            processed = processed[:index]
+            checks = [check for check in checks if check['at'] < opening(day)]
+            capital = {'status': 'INSUFFICIENT', 'reason': 'MISSING_HELD_BAR'}
+            break
+        finally:
+            store.db.execute('RELEASE shadow_day')
     authorization = {'status': 'INSUFFICIENT' if any(c['status'] == 'INSUFFICIENT' for c in checks) else 'CHECKED',
                      'counts': dict(Counter(c['status'] for c in checks)),
                      'reasons': dict(Counter(c['reason'] for c in checks if c['reason'])), 'checks': checks}
-    settings = {k: v for k, v in config.items() if k.startswith(('paper_', 'shadow_'))}
-    rid = digest(encode([METHOD, first, last, symbols, data, evidence, authorization, settings]))[:32]
-    result = {'status': 'SUCCEEDED' if not missing else ('PARTIAL' if processed else 'WAITING_DATA'),
-              'method': METHOD, 'run_id': rid, 'start': first, 'requested_through': last,
+    outcome = 'SUCCEEDED'
+    if missing:
+        outcome = 'PARTIAL' if processed else 'WAITING_DATA'
+    elif authorization['status'] == 'INSUFFICIENT' or (membership['unknown'] and membership['basis'] == 'MEMBERSHIP_EVENTS'):
+        outcome = 'INSUFFICIENT'
+
+    if capital['status'] == 'CHECKED':
+        # Funded lots can differ. If one book cannot honor a withdrawal or
+        # value a holding, suppress that comparison without losing the baseline.
+        funded_id = digest('DEMO_PAPER:' + rid)[:32]
+        store.db.execute('SAVEPOINT shadow_funded')
+        try:
+            for day in processed:
+                run_day(store, config, day, snapshots[day], data, funded_id, capital['receipts'].get(day, []), evidence[day])
+            capital.update(status=outcome, run_id=funded_id)
+        except ReplayGap as gap:
+            store.db.execute('ROLLBACK TO shadow_funded')
+            capital.update(status='INSUFFICIENT', **gap.args[0])
+        finally:
+            store.db.execute('RELEASE shadow_funded')
+    result = {'status': outcome, 'method': METHOD, 'run_id': rid, 'start': first, 'requested_through': last,
               'through': processed[-1] if processed else None, 'missing': missing, 'days': processed,
-              'authorization_checks': authorization,
-              'limitations': '日线近似；未模拟盘中授权更新、12小时心跳、账户回撤停机及公司行为，不代表可执行净收益。缺价未确证停牌时等待。'
-                  'A账保留只研究股票的机械反事实；B/C/D不以只研究计划新入场。影子记录不是账户委托，不按今日名单回写历史。'
+              'authorization_checks': authorization, 'initial_cents': INITIAL_CENTS, 'capital_path': capital,
+              'fees': {k: settings[k] for k in ('paper_min_fee_cents', 'paper_commission_bps', 'paper_sell_tax_bps',
+                                                'paper_slippage_bps') if k in settings},
+              'membership': membership, 'opening_members': {day: snapshots[day] for day in processed},
+              'limitations': '固定10万元基线。日线近似；未模拟盘中授权更新、12小时心跳、账户回撤停机及公司行为，不代表可执行净收益。缺价未确证停牌时等待。'
+                  'A账保留只研究股票的机械反事实；B/C/D不以只研究计划新入场。移出后只管理已有持仓。'
                   '开盘部分减仓与同日剩余仓位退出的先后仍是独立已知边界。'
                   '授权核验：' + encode(authorization['counts']) + '；原因：' + encode(authorization['reasons']) +
-                  '。A/B按历史计划与行情近似；C/D另需来源和发布可见性证明。旧组合缺少提交时间上界，不能仅凭created_at确认开盘前可用。'
+                  '。A/B按历史计划与行情近似；C/D另需来源、发布可见性及适用的当日开盘窗口证明。'
                   'INSUFFICIENT表示历史证据不足，相关C/D项保守跳过，不是研究WAIT，也不能用对应收益评价组合有效性。'}
-    if not missing and authorization['status'] == 'INSUFFICIENT':
-        result['status'] = 'INSUFFICIENT'
-    exists = store.db.execute('SELECT 1 FROM shadow_evaluations WHERE id=?', (rid,)).fetchone()
-    if not exists:
-        for day in processed:
-            run_day(store, config, day, symbols, data, rid)
-        store.db.execute('INSERT INTO shadow_evaluations VALUES(?,?,?,?)', (rid, METHOD, at, encode(result)))
-    store.db.execute('INSERT OR REPLACE INTO service_state VALUES(?,?)', (CURRENT_KEY, rid))
-    return {**result, 'days': [] if exists else processed, 'reused': bool(exists)}
+    if membership['basis'] == 'STATIC_SCENARIO':
+        result['limitations'] += '旧版固定名单无成员历史，仅按指定静态名单做假设对照，不能视为历史名单或实际账户回放。'
+    elif membership['unknown']:
+        result['limitations'] += '缺少开盘前名单历史，跳过相应日期，不得外推完整区间。'
+    store.db.execute('INSERT INTO shadow_evaluations VALUES(?,?,?,?)', (rid, METHOD, at, encode(result)))
+    activate(store, METHOD, CURRENT_KEY, rid, at)
+    return {**result, 'reused': False, 'activated_at': at}
 
 
 def status(store, *, at=None):
-    if at is not None:
-        row = store.db.execute("""SELECT payload_json FROM shadow_evaluations WHERE method=? AND computed_at<=?
-            ORDER BY computed_at DESC,rowid DESC LIMIT 1""", (METHOD, at)).fetchone()
-        return json.loads(row[0]) if row else {'status': 'NOT_RUN', 'method': METHOD}
-    row = store.db.execute("""SELECT e.payload_json FROM shadow_evaluations e JOIN service_state s
-        ON s.key=? AND e.id=s.value WHERE e.method=?""", (CURRENT_KEY, METHOD)).fetchone()
-    return json.loads(row[0]) if row else {'status': 'NOT_RUN', 'method': METHOD}
+    # Creation time cannot tell when a reused batch became current again.
+    if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='shadow_activations'").fetchone():
+        clause = ' AND a.activated_at<=?' if at is not None else ''
+        args = (METHOD, normalize_time(at)) if at is not None else (METHOD,)
+        row = store.db.execute("""SELECT e.payload_json,a.activated_at FROM shadow_activations a
+            JOIN shadow_evaluations e ON e.id=a.run_id AND e.method=a.method WHERE a.method=?"""
+            + clause + ' ORDER BY a.activated_at DESC,a.id DESC LIMIT 1', args).fetchone()
+        if row:
+            return {**json.loads(row[0]), 'activated_at': row[1]}
+    # v3 only recorded creation times. Keep the rows and original pointer,
+    # but never reconstruct a historical activation without evidence.
+    old = store.db.execute("""SELECT 1 FROM shadow_evaluations WHERE method='opening-evidence-v3'
+        AND computed_at<=? LIMIT 1""", (normalize_time(at) if at is not None else now(),)).fetchone()
+    if old:
+        return {'status': 'INSUFFICIENT', 'method': METHOD, 'reason': 'LEGACY_ACTIVATION_UNPROVEN',
+                'limitations': '旧版批次未记录历史生效时间，无法确定当时应使用的版本。'}
+    return {'status': 'NOT_RUN', 'method': METHOD}
 
 
-def summary(store, config, since=None, *, at=None):
+def summary(store, config, since=None, *, at=None, funded=False, batch=None):
     """Per book: return, drawdown, exposure and closed-trade statistics."""
     result = {}
-    current = status(store, at=at)
-    rid = current.get('run_id')
+    current = status(store, at=at) if batch is None else batch
+    path = current.get('capital_path', {}) if funded else current
+    rid = path.get('run_id')
+    if not rid:
+        return {}
     for book in BOOKS:
         for variant in VARIANTS:
             name = book + '-' + variant
             rows = [json.loads(r[0]) | {'day': r[1]} for r in store.db.execute('SELECT payload_json,day FROM shadow_days_v2 WHERE run_id=? AND book=? ORDER BY day', (rid, name))]
             if not rows:
                 continue
-            base = next((r['equity'] for r in reversed(rows) if since and r['day'] < since), INITIAL_CENTS)
+            base = next((r['nav'] for r in reversed(rows) if since and r['day'] < since), INITIAL_CENTS)
             window = [r for r in rows if not since or r['day'] >= since]
+            if not window:
+                continue
             trades = [json.loads(r[0]) for r in store.db.execute("SELECT payload_json FROM shadow_trades_v2 WHERE run_id=? AND book=? AND side='SELL'" + (' AND day>=?' if since else ''), (rid, name, since) if since else (rid, name))]
             wins = [t for t in trades if t.get('realized_cents', 0) > 0]
-            result[name] = {'method': METHOD, 'run_id': rid, 'completeness': current['status'],
-                            'from': window[0]['day'] if window else None, 'to': rows[-1]['day'], 'equity_cents': rows[-1]['equity'],
-                            'return_pct': round((rows[-1]['equity'] / base - 1) * 100, 2),
-                            'max_drawdown_pct': round(max(r['drawdown_bps'] for r in window) / 100, 2) if window else None,
-                            'avg_exposure_pct': round(sum(r['exposure_bps'] for r in window) / len(window) / 100, 1) if window else None,
+            result[name] = {'method': METHOD, 'run_id': rid, 'completeness': path['status'],
+                            'from': window[0]['day'], 'to': rows[-1]['day'], 'equity_cents': rows[-1]['equity'],
+                            'return_pct': round((rows[-1]['nav'] / base - 1) * 100, 2),
+                            'max_drawdown_pct': round(max(r['drawdown_bps'] for r in window) / 100, 2),
+                            'avg_exposure_pct': round(sum(r['exposure_bps'] for r in window) / len(window) / 100, 1),
                             'closed_trades': len(trades), 'win_rate': round(len(wins) / len(trades), 3) if trades else None,
                             'avg_held_days': round(sum(t.get('held_days', 0) for t in trades) / len(trades), 1) if trades else None,
                             'open_positions': len(rows[-1]['positions'])}

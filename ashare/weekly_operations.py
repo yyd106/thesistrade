@@ -6,14 +6,38 @@ from collections import Counter
 REUSE_DETAIL = '沿用未变化的研究结论'
 
 
+# One classification for the daily digest, deterministic review and weekly report.
+# Explicit renewals never represent a fresh research attempt. Legacy receipts with
+# no run attribution, and unknown statuses, must not improve the failure rate.
+_RECEIPT_KIND = """
+    CASE WHEN source!='research_analysis' THEN 'attempt'
+         WHEN status='OK' AND detail=? AND run_id IS NULL THEN 'renewed'
+         WHEN detail=? THEN 'unclassified'
+         WHEN trim(run_id)!='' AND status IN ('OK','FAILED') THEN 'attempt'
+         ELSE 'unclassified' END"""
+
+
+def research_receipts(store, start, end):
+    """Return attempted analysis times for offline attribution, plus excluded totals."""
+    rows = store.db.execute(f"""
+        SELECT status,checked_at,{_RECEIPT_KIND} AS kind FROM data_attempts
+        WHERE source='research_analysis' AND checked_at>=? AND checked_at<?""",
+        (REUSE_DETAIL, REUSE_DETAIL, start, end))
+    attempts, excluded = [], Counter()
+    for status, stamp, kind in rows:
+        if kind == 'attempt':
+            attempts.append({'status': status, 'checked_at': stamp})
+        else:
+            excluded[kind] += 1
+    return {'attempts': attempts, 'renewal_receipts': excluded['renewed'],
+            'unclassified_research_receipts': excluded['unclassified']}
+
+
 def activity(store, start, end):
-    rows = store.db.execute("""
-        SELECT source, status,
-               CASE WHEN source='research_analysis' AND status='OK' AND detail=? AND run_id IS NULL
-                    THEN 'renewed' WHEN source='research_analysis' AND run_id IS NULL
-                    THEN 'unclassified' ELSE 'attempt' END AS kind, count(*) AS n
+    rows = store.db.execute(f"""
+        SELECT source, status, {_RECEIPT_KIND} AS kind, count(*) AS n
         FROM data_attempts WHERE checked_at>=? AND checked_at<? GROUP BY source,status,kind
-        ORDER BY source,status,kind""", (REUSE_DETAIL, start, end))
+        ORDER BY source,status,kind""", (REUSE_DETAIL, REUSE_DETAIL, start, end))
     attempts, gaps, records = {}, {}, Counter()
     for source, status, kind, n in rows:
         if source in ('research_analysis', 'review_analysis'):

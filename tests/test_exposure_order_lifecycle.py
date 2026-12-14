@@ -59,6 +59,7 @@ class ExposureOrderLifecycleTests(unittest.TestCase):
         t.cloud_ready()
         self.cloud(t)
         t.hold('sz000001', 2000, price=1000)
+        t.a_close()
         t.ghold(symbol, 100*SCALE, 7000000, 100000000, 7000000, t.at,
                 {'start': ts-1800, 'end': ts+1800})
         self.capital(t, 1000000)

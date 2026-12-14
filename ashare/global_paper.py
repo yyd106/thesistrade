@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timedelta
 from .storage import now, normalize_time, digest
 from .investment_policy import enabled
-from .global_market import SCALE, notional, quantity_step, quantity_for_notional, latest, fresh, session_open, targets, fx_age, FX_BUY_MAX_AGE, FX_SELL_MAX_AGE
+from .global_market import us_valuation_ready, SCALE, notional, quantity_step, quantity_for_notional, latest, fresh, session_open, targets, fx_age, FX_BUY_MAX_AGE, FX_SELL_MAX_AGE
 
 OPEN = "('OPEN','PARTIAL','UNKNOWN')"
 
@@ -29,9 +29,11 @@ def balance(store, at):
                  fx_at=q['fx_at'] if q else None, average_cost_cents=p['cost_cents']*SCALE/p['qty'],average_native_cost_micros=p['native_cost_micros']*SCALE//p['qty'])
         total += value
         # A last close can value the account out of session, but never execute an order.
-        allowed_age = 90 if q and session_open(symbol, at, json.loads(q['payload_json'])) else 4*86400
-        valid = q and 0 <= (datetime.fromisoformat(at)-datetime.fromisoformat(q['observed_at'])).total_seconds() <= allowed_age
-        valid = valid and 0 <= (datetime.fromisoformat(at)-datetime.fromisoformat(q['fx_at'])).total_seconds() <= 4*86400
+        if symbol.startswith('US:'):
+            valid = us_valuation_ready(q, at)
+        else:
+            allowed_age = 90 if q and session_open(symbol, at, json.loads(q['payload_json'])) else 4*86400
+            valid = fresh(q, at, max_age=allowed_age, fx_max_age=FX_SELL_MAX_AGE)
         p['valuation_complete'] = bool(valid);complete = complete and bool(valid)
     orders = [{**dict(r), 'origin': 'global'} for r in store.db.execute('SELECT * FROM global_orders WHERE status IN '+OPEN)]
     return {'positions': positions, 'orders': orders, 'market_value_cents': total, 'valuation_complete': complete}

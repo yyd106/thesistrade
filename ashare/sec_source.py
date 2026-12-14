@@ -49,6 +49,19 @@ def availability(config):
     return 'READY'
 
 
+def status_label(status):
+    return {
+        'SEC_DISABLED': 'SEC 公司披露数据源未启用',
+        'SEC_CONTACT_REQUIRED': 'SEC 联系邮箱未配置或格式无效',
+        'SEC_RESEARCH_NODE_ONLY': 'SEC 披露仅在研究节点采集',
+        'SEC_FETCH_FAILED': 'SEC 公司披露下载失败',
+        'SEC_PARSE_OR_STORAGE_FAILURE': 'SEC 公司披露解析或存储失败',
+        'PARTIAL': 'SEC 财务期间、币种、数值或披露资料不完整',
+        'MISSING': 'SEC 公司财务底稿尚未取得',
+        'READY': 'SEC 公司资料已取得',
+    }.get(status, '公司财务与披露尚未补齐')
+
+
 def public_config(config):
     """Contact values never enter config show or prospective run snapshots."""
     result = {k: v for k, v in config.items() if k != CONTACT_KEY}

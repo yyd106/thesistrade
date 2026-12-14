@@ -14,12 +14,12 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-# The deployed GitHub merge and reviewed local PR26 commit have the same tree.
-BASE = 'a6762393cba5c2449886361f9e94379546c85285'
-BASE_VERSION = '0.22.13'
+# The Mac still has the pre-PR28 frontend. The web-only cloud hotfix is part of this release.
+BASE = 'c733b989ac56b25e525fbd3fdb94b148a7380d3f'
+BASE_VERSION = '0.23.1'
 UPSTREAM = 'https://github.com/yyd106/thesistrade.git'
 CLOUD = 'https://thesistrade-production.up.railway.app/health'
-VERSION = '0.23.1'
+VERSION = '0.24.0'
 FEATURE = 'manual_stock_scope_v1'
 RUNTIME = Path.home()/'Documents/Codex/Agents/ashare-agent'
 LABEL = 'local.dean.ashare-agent'
@@ -169,7 +169,17 @@ class Service:
         self.plist_bytes=self.plist.read_bytes()
         cfg=json.loads((root/'config.json').read_bytes())
         require(cfg.get('deployment_role')=='research','Unexpected local deployment role')
+        self.data=(root/cfg['data_dir']).resolve()
         self.url='http://127.0.0.1:'+str(int(cfg['ui_port']))+'/health'
+
+    def check_idle(self):
+        import sqlite3
+        db = sqlite3.connect((self.data/'agent.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=4)
+        try:
+            require(not db.execute("SELECT 1 FROM jobs WHERE status='RUNNING' LIMIT 1").fetchone(),
+                    'A research job is running. Wait until it finishes, then retry this release.')
+        finally:
+            db.close()
 
     def pid(self):
         p=subprocess.run(['/bin/launchctl','print',self.label],capture_output=True,text=True,timeout=12)
@@ -219,7 +229,8 @@ def transact(root, old, new, commit, state, service, *, rollback=False):
         service.stop()
         install_files(root,new,old)
         verify(root,old,new)
-        if json.loads((root/'config.json').read_bytes()).get('manual_stock_scope') is True:
+        if ('ashare/stock_scope.py' not in old and
+                json.loads((root/'config.json').read_bytes()).get('manual_stock_scope') is True):
             mark('BASE_RESTORED_STOPPED_PROFILE_ACTIVE')
             return 'BASE_RESTORED_STOPPED_PROFILE_ACTIVE'
         service.start(BASE_VERSION,old_code)
@@ -239,6 +250,7 @@ def transact(root, old, new, commit, state, service, *, rollback=False):
         require(receipt.get('phase')=='ROLLED_BACK','Unfinished installation; run rollback for this release first')
     verify(root,old,new)
     service.check(BASE_VERSION,old_code)
+    if isinstance(service, Service):service.check_idle()
     mark('PREPARED')
     try:
         service.stop()

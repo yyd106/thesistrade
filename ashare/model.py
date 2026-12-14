@@ -207,6 +207,29 @@ def auth_status():
         return 'UNAVAILABLE'
 
 
+class ModelRouteUnavailable(RuntimeError):
+    """Shared Codex dependency failed before stock analysis."""
+    code = 'MODEL_ROUTING_UNAVAILABLE'
+
+    def __init__(self):
+        super().__init__(self.code)
+
+
+def routing_unavailable(log):
+    # Classify only the CLI's terminal diagnostic. Never forward user text or stderr.
+    try:
+        with log.open('rb') as stream:
+            stream.seek(max(0, stream.seek(0, os.SEEK_END) - 4096))
+            lines = stream.read().splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        if line.startswith(b'ERROR:'):
+            return line.strip() in (b'ERROR: workspace routing discovery timed out',
+                                    b'ERROR: workspace routing discovery failed')
+    return False
+
+
 class ModelYield(RuntimeError):
     """A low-priority model call yielded its own process to research; not a model failure."""
 
@@ -303,6 +326,8 @@ def run_json(prompt, schema, folder, timeout=240, *, cancel_event=None):
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
     finish(exit_code=proc.returncode)
+    if proc.returncode and routing_unavailable(folder / 'stderr.log'):
+        raise ModelRouteUnavailable()
     if proc.returncode or not output_path.exists():
         raise RuntimeError(f"Codex分析未完成（退出码{proc.returncode}），详见本地model日志；未切换API")
     # A pinned model that the CLI silently replaced would make results incomparable.

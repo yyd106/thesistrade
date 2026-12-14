@@ -801,7 +801,7 @@ function jobMessage(job) {
   const windowState=r?.manual_window;
   if(job.kind==='cycle'&&windowState){
     const counts=['A','US'].map(market=>{
-      const recorded=Object.keys(windowState.plans?.[market]||{}).length,expected=windowState.expected?.[market]?.length??'—';
+      const recorded=windowState.plans?.[market]?Object.keys(windowState.plans[market]).length:'未知',expected=windowState.expected?.[market]?.length??'—';
       return (market==='A'?'A股':'美股')+' '+recorded+' / '+expected;
     });
     const authorized=windowState.a_priority&&windowState.a_cloud_ack_at?'A股组合已取得云端回执，晨间美股暂停新增买入。':windowState.cloud_ack_at?'本窗口组合已取得云端回执。':'本窗口尚无云端回执。';
@@ -1015,9 +1015,10 @@ function supervisionLabel(item) {
   const verdict={RECOMMEND:'建议通过（非批准）',REVISE:'退回修改建议',INSUFFICIENT:'证据不足',REJECT:'建议驳回'};
   return '已审查 · '+(verdict[item.verdict]||'已记录')+(item.approval==='WAITING_USER'?' · 等待你批准':'');
 }
-function drawSupervision(box,data) {
+function drawSupervision(box,data,manual=false,waiting=null) {
+  if(manual)box.append(el('p',supervisionPause(waiting),'caution'));
   const items=(data?.items||[]).slice(0,30),current=items.filter(x=>x.status!=='STALE'&&x.display_bucket!=='HISTORY'),history=items.filter(x=>x.status==='STALE'||x.display_bucket==='HISTORY');
-  if(!items.length)box.append(el('p','评估批次或完整提案形成后自动排队审查。','subtle'));
+  if(!items.length&&!manual)box.append(el('p','评估批次或完整提案形成后自动排队审查。','subtle'));
   for(const error of (data?.discovery?.errors||[]).slice(0,3))box.append(el('p','材料待核实：'+error,'caution'));
   if((data?.discovery?.error_count||data?.discovery?.errors?.length||0)>3)box.append(el('p','还有其他材料待核实，完整原因可在本机监督记录查看。','subtle'));
   if(items.length)box.append(el('p','页面展示 '+items.length+' / '+(data?.reviews_total??items.length)+' 条审查 · 每个对象优先最近一次。','subtle'));
@@ -1026,7 +1027,7 @@ function drawSupervision(box,data) {
     const stale=item.status==='STALE';
     if(!stale&&item.summary)row.append(proposalText('p',proposalExcerpt(item.summary,240)));
     if(!stale&&item.error)row.append(el('p',readableError(item.error),'caution'));
-    if(item.status==='DEFERRED')row.append(el('p',item.attempts>=3?'自动重试已用完，待人工核查。':'下次重试不早于 '+when(item.next_attempt_at),'subtle'));
+    if(item.status==='DEFERRED'&&!manual)row.append(el('p',item.attempts>=3?'自动重试已用完，待人工核查。':'下次重试不早于 '+when(item.next_attempt_at),'subtle'));
     row.append(el('p',(({BATCH:'运行与评估',PROPOSAL:'方案审查',FOLLOWUP:'上线后复核'})[item.kind]||'审查')+' · '+(item.reviewer==='chatgpt'?'ChatGPT':item.reviewer||'审查员')+' · '+when(item.finished_at||item.created_at),'subtle'));
     const d=details(stale?'查看失效记录标识':'查看审查依据与下一步','supervision:'+item.id);d.append(proposalText('p','审查编号：'+item.id));
     if(stale)d.append(el('p','材料已变化，原建议不再作为当前行动依据。完整旧结论保留在本机供追溯。','subtle'));
@@ -1296,7 +1297,9 @@ function renderActivity(s) {
     table('fills',['时间','股票 / 方向','股数 / 均价','费用 / 已实现盈亏'],(s.fills||[]).map(f=>[shortTime(f.occurred_at),f.symbol+' '+label(f.side),f.qty+' / '+money(f.price_cents),money(f.fee_cents)+' / '+(f.side==='SELL'?signed(f.realized_cents):'买入不结算已实现盈亏')]));
     applyResearchVisibility();return;
   }
-  if($('supervision'))renderChanged('supervision',s.supervision||{items:[]},box=>drawSupervision(box,s.supervision));
+  const pending=progressFresh(s)?s.research_progress.supervision_pending:null;
+  if($('supervision'))renderChanged('supervision',[s.supervision,manualStocks(s),pending],
+    box=>drawSupervision(box,s.supervision,manualStocks(s),pending));
   if($('proposals'))renderChanged('proposals',s.supervision?.proposals??null,box=>drawProposals(box,s.supervision?.proposals));
   if($('score-diagnostics'))renderChanged('score-diagnostics',{data:s.supervision?.diagnostics??null,hour:Math.floor(Date.parse(s.at)/3600000)},box=>drawScoreDiagnostics(box,s.supervision?.diagnostics));
   const market=s.market_phase==='CONTINUOUS';
@@ -1331,13 +1334,77 @@ function scheduleSummary(schedule){
   return '北京时间 '+schedule.collection.join('、')+' 更新资料与研究；交易时段'+(interval?'每 '+interval+' 分钟':'按配置时间')+
     (schedule.execution_mode==='RULES'?'按有效策略检查买卖':'检查盘面')+'；'+schedule.review+' 复盘。离线期间错过的研究会在后台恢复后补做最近一轮，旧交易不追单。';
 }
+function supervisionPause(count){
+  return '固定名单模式暂停独立监督的自动发现和审查，待审 '+(count??'未知')+' 项（含延期）。后台模型实验暂停，日常复盘仍按单独计划调度。';
+}
+function secDescription(code){
+  return ({READY:'已就绪',MISSING:'缺少披露资料',PARTIAL:'披露资料不完整',SEC_DISABLED:'未启用',
+    SEC_CONTACT_REQUIRED:'缺少联系信息',SEC_RESEARCH_NODE_ONLY:'仅研究端可访问',SEC_FETCH_FAILED:'下载失败',
+    SEC_PARSE_OR_STORAGE_FAILURE:'解析或保存失败'})[code]||'未知';
+}
+function progressFresh(s){
+  // The display channel normally runs once a minute. Old summaries remain dated history.
+  const age=Date.parse(s.at)-Date.parse(s.research_progress?.generated_at);
+  return Number.isFinite(age)&&age<=180000&&age>= -120000;
+}
+function researchWindowClock(s){
+  // Use the server clock and today's Beijing window, independent of the browser's time zone.
+  if(!manualStocks(s)||!progressFresh(s))return {};
+  const p=s.research_progress,at=Date.parse(s.at),start=Date.parse(p.scheduled_at);
+  if(!Number.isFinite(start)||start>at||Date.parse(p.generated_at)<start)return {};
+  const day=new Date(at+8*3600000).toISOString().slice(0,10);
+  const hour=(start-Date.parse(day+'T00:00:00+08:00'))/3600000;
+  const minutes={8:85,12:60,20:240}[hour];
+  if(!minutes)return {};
+  const end=start+minutes*60000,remaining=Math.max(0,Math.ceil((end-at)/60000));
+  const countdown='截止 '+({8:'09:25',12:'13:00',20:'24:00'})[hour]+(remaining?'，剩余 '+remaining+' 分钟':'，窗口已结束');
+  const ack=Date.parse(p.cloud_ack_at);
+  if(hour!==8||at<end-600000||at>=start+4*3600000||s.deployment_role==='standalone'
+      ||(ack>=start&&ack<end&&ack<=at))return {countdown};
+  const reminder=remaining?'早盘提醒，距 09:25 仅剩 '+remaining+' 分钟。':'早盘窗口已于 09:25 截止。';
+  const receipt=ack>=end&&ack<=at?'本轮签收未在截止前完成。':'截至 Mac 摘要 '+shortTime(p.generated_at)+'，尚未看到本轮 A股组合签收。';
+  return {countdown,warning:reminder+receipt+'请核对研究端和云端回执。'};
+}
+function progressStatus(s){
+  const p=s.research_progress;
+  if(!p?.generated_at)return '进度未知，等待研究端摘要';
+  if(!progressFresh(s))return '进度未知，上次摘要 '+shortTime(p.generated_at);
+  const scheduler=p.scheduler_enabled===false?'调度已暂停 · ':'';
+  if(!p.scheduled_at)return scheduler+'暂无窗口记录';
+  const stage={COLLECTING:'采集与研究中',A_RESEARCHED:'A股已研究',A_PUBLISHED:'A股组合已发布',
+    US_INCOMPLETE_AFTER_A:'A股已发布，美股待补齐',INCOMPLETE_RESEARCH:'研究未完成',PORTFOLIO_PENDING:'待组合判断',
+    PORTFOLIO_DEFERRED:'组合判断延期',PUBLISH_PENDING:'等待发布确认',PUBLISHED:'已发布',LOCAL_DECISION:'本地判断完成',
+    OFFLINE:'等待恢复连接',MISSED:'窗口已错过',SCOPE_CHANGED:'研究范围已变化',MODEL_BACKOFF:'等待模型重试'}[p.stage];
+  const status=p.status==='DEFERRED'?'已延期':p.status?label(p.status):'状态未知';
+  const {countdown}=researchWindowClock(s);
+  return scheduler+shortTime(p.scheduled_at)+' 窗口 · '+status+(stage?' · '+stage:'')+(countdown?' · '+countdown:'');
+}
+function renderResearchProgress(s){
+  const panel=$('research-progress');if(!panel)return;
+  const detail=$('progress-detail'),summary=$('progress-summary');
+  panel.hidden=!canViewResearch()||!manualStocks(s);
+  detail.replaceChildren();summary.textContent='';
+  if(panel.hidden)return;
+  const p=s.research_progress||{},stamp=t=>t?when(t):'未知';
+  const ratio=(done,total)=>done==null||total==null?'未知':done+' / '+total;
+  summary.textContent=progressStatus(s);
+  detail.append(el('p','以下为最近一次摘要。Mac 采样 '+stamp(p.generated_at)+(s.deployment_role==='cloud'?' · 云端收到 '+stamp(p.received_at):'')+' · Mac 账本副本截至 '+stamp(p.ledger_at),'subtle'));
+  detail.append(el('p','Mac 研究调度'+(p.scheduler_enabled==null?'状态未知':p.scheduler_enabled?'已开启':'已暂停')+' · 最近响应 '+stamp(p.heartbeat_at)));
+  detail.append(el('p','窗口 '+stamp(p.scheduled_at)+' · 登记计划 A股 '+ratio(p.a_plans,p.a_expected)+'、美股 '+ratio(p.us_plans,p.us_expected)
+    +' · 本轮组合回执 '+stamp(p.cloud_ack_at)+(p.stage==='MODEL_BACKOFF'?' · 最早重试 '+stamp(p.next_retry_at):'')));
+  detail.append(el('p','最近采集批次来源检查通过 '+ratio(p.source_ok,p.source_checks)+' · 美股资料待补 '+(p.us_gaps??'未知')+' 只 · SEC 披露源 '+secDescription(p.sec)));
+  detail.append(el('p','Mac 累计资料 '+(p.documents??'未知')+' 份 · 研究快照 '+(p.snapshots??'未知')+' 份。计划登记数包含等待和沿用，不能代表资料齐全。','subtle'));
+  detail.append(el('p',supervisionPause(p.supervision_pending),'caution'));
+}
 function render(s) {
   syncResearchAccess(s);state=s;connected=true;
   renderNotice(s);
   const active=s.active_jobs||[],cycle=active.find(j=>['cycle','collect','research'].includes(j.kind));
-  $('service').textContent=s.scheduler_enabled?'自动运行中':'自动运行已暂停';$('service').className=s.scheduler_enabled?'':'problem';
+  const cloud=s.deployment_role==='cloud',role=cloud?'云端模拟执行':s.deployment_role==='research'?'Mac 研究':'本机';
+  renderResearchProgress(s);
+  $('service').textContent=role+(s.scheduler_enabled?'调度已开启':'调度已暂停');$('service').className=s.scheduler_enabled?'':'problem';
   const next=s.next_runs.find(r=>r.kind==='cycle');
-  $('next-research').textContent=cycle?'正在更新研究与资料':next?'下次研究 '+shortTime(next.scheduled_at)+' 开始':'';
+  $('next-research').textContent=cloud?(canViewResearch()&&manualStocks(s)?'Mac 研究 · '+progressStatus(s):''):cycle?'正在更新研究与资料':next?'下次研究 '+shortTime(next.scheduled_at)+' 开始':'';
   $('research-timing').textContent=cycle?'正在更新，完成后自动显示结果':s.watchlist.length+' 只自选股';
   const updates=researchUpdate(s);
   $('last-updated').textContent='上次更新时间：'+(updates.latest?when(updates.latest)+'（研究）':'尚无成功研究');
@@ -1345,22 +1412,29 @@ function render(s) {
   const latestIssue=s.jobs.find(j=>j.status==='FAILED'&&!s.jobs.some(n=>n.kind===j.kind&&n.scheduled_at>j.scheduled_at&&n.status==='DONE'));
   const attention=$('attention');attention.replaceChildren();
   const staleHeartbeat=!s.state.heartbeat||(new Date(s.at)-new Date(s.state.heartbeat)>60000);
-  if(staleHeartbeat){$('service').textContent='自动任务状态需要检查';$('service').className='problem';attention.append(document.createTextNode('自动任务暂未响应。现有结果仍可查看，'+(currentUser?.role==='GUEST'?'请联系管理员检查。':'请检查运行详情。')),link('查看状态','/admin/settings#diagnostics'));}
-  else if(!s.scheduler_enabled)attention.append(document.createTextNode(currentUser?.role==='GUEST'?'自动运行已暂停，等待管理员恢复。':'自动运行已暂停。需要继续定时更新时，请在“固定关注与自动运行”中开启。'));
-  else if(latestIssue)attention.append(document.createTextNode('最近一次'+label(latestIssue.kind)+'未完成，现有结果已保留。'),link('查看任务原因','/admin/settings#diagnostics'));
+  if(staleHeartbeat){$('service').textContent=role+'调度状态需要检查';$('service').className='problem';attention.append(document.createTextNode(role+'调度暂未响应。现有结果仍可查看，'+(currentUser?.role==='GUEST'?'请联系管理员检查。':'请检查运行详情。')),link('查看状态','/admin/settings#diagnostics'));}
+  else if(!s.scheduler_enabled)attention.append(document.createTextNode(role+'调度已暂停。'));
+  else if(latestIssue)attention.append(document.createTextNode(role+'最近一次'+label(latestIssue.kind)+'未完成，现有结果已保留。'),link('查看任务原因','/admin/settings#diagnostics'));
+  const morningWarning=canViewResearch()&&researchWindowClock(s).warning;
+  if(morningWarning)attention.append(el('p',morningWarning,'caution'));
   if(s.account.risk?.halted)attention.append(el('p','账户回撤达到25%风控阈值：已停止新买入、撤销未成交买单；在市场允许时逐步平仓。恢复买入需重新确认。'));
   const risk=$('portfolio-risk');if(risk){risk.hidden=!s.account.investment_policy;risk.textContent='无杠杆模拟 · 持有周期按天 · 每小时复核'+(s.account.risk?.drawdown_bps!=null?' · 当前回撤 '+(s.account.risk.drawdown_bps/100).toFixed(2)+'%':'')+' / 风控阈值25%';}
-  if(s.research_lease){const r=s.research_lease;attention.append(el('p',r.active?'组合研究已同步 · 最近完成 '+when(r.completed_at):'本地组合研究已过期或尚未就绪：暂停新买入，继续持仓风险检查。',r.active?'subtle':'caution'));}
+  if(s.research_lease){
+    const r=s.research_lease;
+    const freshness=r.active?'组合研究仍在有效期内':'组合研究已过期或尚未就绪，暂停新增买入';
+    attention.append(el('p',freshness+' · 最近完成 '+(r.completed_at?when(r.completed_at):'未知')
+      +(canViewResearch()?' · 云端接收 '+(r.received_at?when(r.received_at):'未知')+' · 有效期至 '+(r.expires_at?when(r.expires_at):'未知'):''),r.active?'subtle':'caution'));
+  }
   attention.hidden=!attention.textContent;
   renderWatchlist(s);renderAccount(s);renderWithdrawals(s);renderCostBudget(s);renderActivity(s);renderFollowups(s);if(!manualStocks(s))renderDynamic(s);renderPortfolioStrategy(s);renderStrategyFreshness(s);renderTraderView(s);
   if(manualStocks(s)&&currentBoard==='dynamic')selectBoard('watchlist');
   const settingsRows=editorStocks(s);
   if(!editing)$('watchlist').value=settingsRows.map(w=>w.symbol+' '+w.name).join('\n');
-  $('settings-summary').textContent=(manualStocks(s)?fixedWatchlist(s).length+' 只 A股 · '+(s.schedule.manual_us_stocks||[]).length+' 只美股':settingsRows.length+' 只固定关注股票')+' · '+(s.scheduler_enabled?'自动运行已开启':'已暂停');
-  $('schedule').textContent=scheduleSummary(s.schedule);
-  $('toggle').textContent=s.scheduler_enabled?'暂停自动运行':'开启自动运行';
-  $('diagnostic-summary').textContent=active.length?active.length+' 项任务处理中':'暂无进行中的任务';
-  $('technical-state').textContent='服务版本 '+s.version+' · 最近正常运行 '+when(s.state.heartbeat)+' · '+s.documents+' 份资料'+(s.state.last_error?' · 最近异常：'+readableError(s.state.last_error):'');
+  $('settings-summary').textContent=(manualStocks(s)?fixedWatchlist(s).length+' 只 A股 · '+(s.schedule.manual_us_stocks||[]).length+' 只美股':settingsRows.length+' 只固定关注股票')+' · '+role+(s.scheduler_enabled?'调度已开启':'调度已暂停');
+  $('schedule').textContent=(cloud?'配置的研究时间仅供参考，实际进度以 Mac 摘要为准。':'')+scheduleSummary(s.schedule);
+  $('toggle').textContent=cloud?'请在 Mac 管理调度':s.scheduler_enabled?'暂停自动运行':'开启自动运行';
+  $('diagnostic-summary').textContent=role+' · '+(active.length?active.length+' 项任务处理中':'暂无进行中的任务');
+  $('technical-state').textContent=role+'服务版本 '+s.version+' · 最近响应 '+when(s.state.heartbeat)+(cloud?(manualStocks(s)?' · 资料保存在 Mac，数量见研究进度摘要':' · Mac 资料数量未知'):' · 资料 '+(s.documents??'未知')+' 份')+(s.state.last_error?' · 最近异常：'+readableError(s.state.last_error):'');
   table('jobs',['计划时间','任务','结果'],s.jobs.map(j=>[when(j.scheduled_at),label(j.kind),readableError(j.error)||jobMessage(j)[0]]));
   table('sources',['来源','状态','详情'],[...(s.background_failures||[]).map(f=>[f.label+(f.title?' · '+f.title:''),'待恢复',f.reason+' '+f.impact]),...s.source_checks.map(c=>[traderText(c.source)+(c.symbol?' '+c.symbol:''),label(c.status),readableError(c.detail)])]);
   for(const kind of ['cycle','slot','review']){
@@ -1372,11 +1446,58 @@ function render(s) {
   }
   applyResearchVisibility();updateButtons();
 }
-// Notices for Dean: only matters that are his to decide, one at a time, oldest first. Guests never see them.
+// Active approvals sort by expiry on the server, ahead of ordinary notices.
 const noticeKinds={DECISION:'需要你决定',VETO:'将自动上线 · 可以否决',INFO:'通知'};
 const noticeAuthors={agent:'运维助手',claude:'Claude（历史审查）',program:'程序',reviewer:'外部审查员',chatgpt:'ChatGPT 审查'};
 const noticeLater=new Set(),noticeAnswered=new Set();
 let noticeShown=null,noticePending=null,noticeBusy=false;
+let noticeSelection=null,noticeQueue='approvals',noticeOffset=0,noticePageSize=20,noticeRead=0;
+async function loadNoticePage(queue=noticeQueue,offset=noticeOffset){
+  if(!canViewResearch()||!$('notice-browser')?.open)return;
+  const read=++noticeRead;
+  noticeQueue=queue;noticeOffset=Math.max(0,offset);
+  const list=$('notice-list'),page=$('notice-page');
+  list.replaceChildren();page.textContent='正在读取…';
+  $('notice-prev').disabled=$('notice-next').disabled=true;
+  for(const kind of ['approvals','other'])$('notice-'+kind).setAttribute('aria-pressed',String(queue===kind));
+  try{
+    const data=await api.get('/api/notices?queue='+queue+'&offset='+noticeOffset);
+    if(read!==noticeRead||!canViewResearch()||!$('notice-browser').open)return;
+    noticePageSize=data.limit;
+    const title=queue==='approvals'?'待审批':'其他通知';
+    page.textContent=title+' · 第 '+(1+Math.floor(data.offset/data.limit))+' 页'+(data.items.length?'':' · 本页暂无待办');
+    $('notice-prev').disabled=data.offset===0;$('notice-next').disabled=!data.has_more;
+    for(const item of data.items){
+      const line=el('p'),b=el('button');b.type='button';b.textContent=item.title;
+      b.addEventListener('click',()=>{
+        if(read!==noticeRead||!canViewResearch()||noticeBusy||noticeAnswered.has(item.id))return;
+        noticeSelection=item;renderNotice(state);
+      });
+      line.append(b,el('span',item.deadline?' 截至 '+when(item.deadline):' 收到于 '+when(item.created_at),'subtle'));
+      list.append(line);
+    }
+  }catch(error){
+    if(read===noticeRead&&canViewResearch())page.textContent='读取失败，请刷新。'+error.message;
+  }
+}
+function initNoticeBrowser(){
+  const browser=$('notice-browser');
+  if(!browser)return;
+  browser.addEventListener('toggle',()=>{
+    if(browser.open)loadNoticePage();
+    else{noticeRead++;$('notice-list').replaceChildren();renderNotice(state);}
+  });
+  $('notice-browse').addEventListener('click',()=>{
+    if(!canViewResearch()||noticeBusy)return;
+    if(noticeShown)noticeLater.add(noticeShown);
+    noticeSelection=null;noticeShown=null;$('notice-dialog').close();
+    browser.open=true;browser.scrollIntoView({block:'start'});
+  });
+  for(const kind of ['approvals','other'])$('notice-'+kind).addEventListener('click',()=>loadNoticePage(kind,0));
+  $('notice-reload').addEventListener('click',()=>loadNoticePage());
+  $('notice-prev').addEventListener('click',()=>loadNoticePage(noticeQueue,noticeOffset-noticePageSize));
+  $('notice-next').addEventListener('click',()=>loadNoticePage(noticeQueue,noticeOffset+noticePageSize));
+}
 function noticeActions(kind) {
   return ({DECISION:[{action:'APPROVE',label:'批准',confirm:'确认批准',primary:true},{action:'REJECT',label:'不批准',confirm:'确认不批准'}],
     VETO:[{action:'VETO',label:'否决这项改动',confirm:'确认否决',primary:true},{action:'ACK',label:'不否决'}],
@@ -1451,13 +1572,14 @@ function drawNoticeActions(n) {
     b.addEventListener('click',()=>answerNotice(n,a,b));box.append(b);
   }
   const later=el('button','稍后再看');later.type='button';
-  later.addEventListener('click',()=>{noticeLater.add(n.id);noticeShown=null;$('notice-dialog').close();renderNotice(state);});
+  later.addEventListener('click',()=>{noticeLater.add(n.id);noticeSelection=null;noticeShown=null;$('notice-dialog').close();renderNotice(state);});
   box.append(later);
 }
 function renderNotice(s) {
   if(!canViewResearch()){clearNotice();return;}
   const dialog=$('notice-dialog');if(!dialog)return;
-  const n=nextNotice(s);
+  if($('notice-inbox'))$('notice-inbox').hidden=s?.deployment_role==='research';
+  const n=noticeSelection||($('notice-browser')?.open?null:nextNotice(s));
   if(!n){if(dialog.open&&!noticeBusy)dialog.close();noticeShown=null;return;}
   if(noticeShown===n.id&&dialog.open){if(approvalNoticeExpired(n))drawNoticeActions(n);return;}
   noticeShown=n.id;noticePending=null;
@@ -1481,11 +1603,18 @@ async function answerNotice(n,a,button) {
   try{
     await api.post('/api/notices/decide',{id:n.id,action:a.action,...(n.approval_request?{expected_hash:n.approval_request.hash}:{})});
     if(!canViewResearch())return;
-    noticeAnswered.add(n.id);noticeBusy=false;noticeShown=null;$('notice-dialog').close();renderNotice(state);await refresh();
+    noticeAnswered.add(n.id);noticeBusy=false;noticeSelection=null;noticeShown=null;
+    $('notice-dialog').close();renderNotice(state);
+    if($('notice-browser')?.open)loadNoticePage();
+    await refresh();
   }catch(error){if(canViewResearch())feedback('notice-feedback',error.message,'error');}
   finally{noticeBusy=false;button.disabled=false;}
 }
 function clearNotice(){
+  noticeRead++;noticeSelection=null;noticeOffset=0;noticeQueue='approvals';
+  if($('notice-inbox'))$('notice-inbox').hidden=true;
+  if($('notice-browser'))$('notice-browser').open=false;
+  for(const id of ['notice-list','notice-page'])if($(id))$(id).replaceChildren();
   const dialog=$('notice-dialog');if(dialog?.open)dialog.close();
   for(const id of ['notice-body','notice-title','notice-meta','notice-actions','notice-kind','notice-feedback'])if($(id))$(id).replaceChildren();
   if($('notice-feedback'))$('notice-feedback').hidden=true;
@@ -1640,7 +1769,8 @@ async function boot() {
   document.querySelectorAll('a[href^="#"]').forEach(a=>a.addEventListener('click',()=>{const target=$(a.getAttribute('href').slice(1));if(target?.tagName==='DETAILS')target.open=true;else if(target?.id==='settings-section')target.querySelector('details').open=true;}));
   document.querySelectorAll('[data-run]').forEach(b=>{b.dataset.idleLabel=b.textContent;b.addEventListener('click',()=>runAction(b));});
   $('watchlist').addEventListener('input',()=>{editing=true;pendingWatchlist=null;$('watchlist-changes').hidden=true;$('save').textContent='检查名单变更';});
-  $('notice-dialog')?.addEventListener('cancel',()=>{if(noticeShown)noticeLater.add(noticeShown);noticeShown=null;});
+  initNoticeBrowser();
+  $('notice-dialog')?.addEventListener('cancel',()=>{if(noticeShown)noticeLater.add(noticeShown);noticeSelection=null;noticeShown=null;});
   $('save').addEventListener('click',submitWatchlist);
   $('dynamic-toggle').addEventListener('click',()=>{if(state?.dynamic)saveSettings($('dynamic-toggle'),{dynamic_enabled:!state.dynamic.enabled},'dynamic-feedback',state.dynamic.enabled?'新闻跟踪已暂停，已有相关持仓继续管理。':'已开启新闻跟踪。');});
   $('toggle').addEventListener('click',()=>{if(state)saveSettings($('toggle'),{scheduler_enabled:!state.scheduler_enabled},'schedule-feedback',state.scheduler_enabled?'已暂停新任务，现有任务会继续完成。':'已开启自动运行。');});
@@ -1674,7 +1804,7 @@ function syncResearchAccess(data){
   if(data?.research_access!==false||!canViewResearch())return;
   currentUser={...currentUser,role:'GUEST'};document.body.dataset.role='GUEST';
   stockData=null;state=null;watchedJobs.clear();renderingCache.clear();
-  clearNotice();
+  clearNotice();renderResearchProgress({});
   for(const id of ['stock-content','stock-history'])if($(id))$(id).replaceChildren();
   if($('current-user'))$('current-user').textContent='访客';
   initStrategyDownload();applyResearchVisibility();
@@ -1895,6 +2025,11 @@ function drawGlobalWatchlistRow(table,target,s){
   const summaryRow=el('tr',null,'watchlist-summary-row'),cell=el('td'),research=details(target.manual?'公司研究与资料':'研究逻辑与动态影响','watchlist-research:'+target.asset);cell.colSpan=6;
   if(pp){research.append(el('p',pp.thesis,'watchlist-status-summary'),el('p','持有参考 '+pp.holding_days+' 天 · 每小时复核 · 研究有效至 '+shortTime(p.valid_until),'subtle'));}
   else research.append(el('p','等待本轮研究形成交易计划。','subtle'));
+  if(target.category==='US'&&target.manual){
+    const stance=pp?.model_status==='SUCCEEDED'&&pp.analysis?.stance==='WAIT'?' · 模型判断观望':
+      pp?.model_status==='NOT_NEEDED'?' · 本次未调用模型':pp?.model_status==='DEFERRED'?' · 模型判断未完成':'';
+    research.append(el('p','该计划的 SEC 公司披露 · '+secDescription(pp?.sec_status)+stance,pp?.sec_status==='READY'?'subtle':'caution'));
+  }
   if(target.recheck)research.append(el('p','最近复核 '+shortTime(target.recheck.checked_at)+(blockers.length?' · '+blockers.join('；'):''),'subtle'));
   if(q)research.append(el('p','美元兑人民币 '+(q.fx_micros/1e6).toFixed(4)+' · '+shortTime(q.fx_at),'subtle'));
   if(target.indicator)research.append(el('p','历史指标 '+indicatorText(target)+' · '+target.indicator.date,'subtle'));
@@ -2030,6 +2165,7 @@ function renderWatchlist(s){
   $('watchlist-refresh-button').dataset.run=watchlistRefreshKind(s,observationCategory);
   $('watchlist-note').hidden=false;
   $('watchlist-note').textContent=observationCategory==='CN'?'单位：元。成本价为当前持仓的平均买入成本（含买入费用）。盈亏按已取得的最近报价计算；参考区间用于观察。':'持仓价值与浮动盈亏以人民币显示；现价、成本价及买卖区间使用标注的原币单位。较成本变动按原币计算，人民币盈亏还受汇率影响。';
+  if(observationCategory==='US')$('watchlist-note').textContent+=' 美元买卖区间和止损价仅供参考。模拟买单按限价撮合，可能低于参考区间下限成交。止盈、止损按含买入费用的人民币持仓成本与按当前汇率折算的市值判定。';
   const update=researchUpdate({watchlist:visible.filter(r=>r.category==='CN')});
   $('last-updated').textContent='最近完成公司研究：'+(update.latest?when(update.latest):'尚无成功研究');
   $('update-coverage').textContent='当前筛选的 A股公司中，'+update.completed+' / '+update.total+' 只已完成公司研究。'+(manualMode?'':'产业线索与公司研究分别展示。');

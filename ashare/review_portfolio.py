@@ -71,7 +71,8 @@ def valuation(store,p,boundary,known_at):
             'market_value_cents':value,'unrealized_cents':value-p['cost_cents'] if value is not None else None,
             'price_cents':notional(SCALE,q['price_micros'],q['fx_micros']) if q else None,'price_micros':q['price_micros'] if q else None,
             'currency':'USD','fx_micros':q['fx_micros'] if q else None,'fx_at':q['fx_at'] if q else None,
-            'quote_at':q['observed_at'] if q else None,'quality':quality,'late_quote':bool(q and q['first_seen_at']>boundary)}
+            'quote_at':q['observed_at'] if q else None,'quote_first_seen_at':q['first_seen_at'] if q else None,
+            'quality':quality,'late_quote':bool(q and q['first_seen_at']>boundary)}
     # Observation time defines the cutoff; receipt time defines the revision's
     # knowledge. Late historical quotes are disclosed, never treated as known then.
     quotes=[]
