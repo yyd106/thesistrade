@@ -292,10 +292,15 @@ def build(store,config,at):
         detail = f"可用空间{disk['free_gb']}GB，数据库{disk['db_gb']}GB，备份{disk['backups_gb']}GB。"
         if disk.get('budget_pct', 0) >= 90:
             detail += f"程序合计{disk.get('program_gb')}GB已达存储预算{disk.get('budget_gb')}GB的{disk['budget_pct']}%。"
-        add('service:disk','MARKET','磁盘空间或数据库体积超过警戒线',
+        from .maintenance import disk_label
+        for leader in disk.get('largest_categories', []):
+            delta = leader['delta_7d_bytes']
+            trend = '7日增量待积累' if delta is None else f"7日变化{delta/1e9:+.2f}GB"
+            detail += f"{leader['category']} {leader['bytes']/1e9:.2f}GB（{trend}）。"
+        add('service:disk','MARKET',disk_label(disk),
             detail,owner='USER',state='ACTION',
-            action='按运维手册“磁盘空间”一节处理：确认备份保留设置、清理旧发布包副本，必要时停服务后整理数据库。',
-            trigger='空间释放后自动消失',done='可用空间和数据库体积回到警戒线以内',impact='空间耗尽会导致研究、复盘与备份失败')
+            action='先核对增量、备份保留和恢复能力。清理前列出清单并取得批准。',
+            trigger='空间释放后自动消失',done='可用空间、数据库体积和项目预算都回到警戒线以内',impact='空间耗尽会导致研究、复盘与备份失败')
     return items,latest
 
 

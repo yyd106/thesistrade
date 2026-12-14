@@ -95,3 +95,41 @@ for(const [receipt,expected] of [
   assert.match(get(target).textContent,expected);
 }
 console.log('Manual A/US management, two-step submission, research lock, scope and schedule passed.');
+
+source.deployment_role='cloud';
+run('renderResearchProgress(source)');
+assert.match(get('progress-summary').textContent,/进度未知/);
+assert.match(contents(get('progress-detail')),/美股资料待补 未知/);
+source.research_progress={generated_at:source.at,scheduled_at:source.at,stage:'MODEL_BACKOFF',status:'DEFERRED',
+  a_expected:22,a_plans:19,us_expected:7,us_plans:0,supervision_pending:12,sec:'SEC_DISABLED'};
+run('renderResearchProgress(source)');
+assert.match(get('progress-summary').textContent,/等待模型重试/);
+assert.match(contents(get('progress-detail')),/19 \/ 22.*0 \/ 7.*披露源 未启用.*待审 12 项.*模型实验暂停.*日常复盘/);
+source.research_progress.stage='MISSED';
+assert.match(run('progressStatus(source)'),/已错过/);
+source.research_progress.generated_at='2026-11-23T00:30:00Z';
+assert.match(run('progressStatus(source)'),/进度未知/);
+source.observation.items[2].trade_plan.payload.sec_status='SEC_FETCH_FAILED';
+run("observationCategory='US';renderWatchlist(source)");
+assert.match(get('watchlist-note').textContent,/仅供参考.*限价撮合.*低于.*含买入费用.*人民币.*汇率/);
+assert.match(contents(get('stocks')),/SEC 公司披露.*下载失败/);
+run("currentUser={role:'GUEST'};renderResearchProgress(source)");
+assert.equal(get('research-progress').hidden,true);
+assert.equal(get('progress-detail').children.length,0);
+
+const windowClock=run('researchWindowClock');
+function clock(time,start='2026-12-14T08:00:00+08:00',ack=null,generated=time){
+  return windowClock({...source,at:time,research_progress:{generated_at:generated,scheduled_at:start,cloud_ack_at:ack}});
+}
+const alertAt='2026-12-14T09:15:00+08:00',endAt='2026-12-14T09:25:00+08:00';
+assert.equal(clock('2026-12-14T09:14:59+08:00').warning,undefined);
+assert.match(clock(alertAt).countdown,/09:25.*剩余 10 分钟/);
+assert.match(clock(alertAt).warning,/早盘提醒.*本轮 A股组合签收/);
+assert.match(clock(endAt).warning,/已于 09:25 截止.*尚未看到/);
+assert.match(clock('2026-12-14T09:30:00+08:00',undefined,endAt).warning,/未在截止前完成/);
+assert.equal(clock(endAt,undefined,alertAt).warning,undefined);
+assert.equal(clock(endAt,'2026-12-11T08:00:00+08:00').warning,undefined);
+assert.equal(clock(endAt,undefined,null,alertAt).warning,undefined);
+assert.equal(clock(endAt,undefined,null,null).warning,undefined);
+assert.match(clock('2026-12-14T12:30:00+08:00','2026-12-14T12:00:00+08:00').countdown,/13:00.*剩余 30 分钟/);
+assert.match(clock('2026-12-14T23:59:30+08:00','2026-12-14T20:00:00+08:00').countdown,/24:00.*剩余 1 分钟/);

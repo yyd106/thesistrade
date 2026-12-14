@@ -16,10 +16,26 @@ from .calendar import last_completed_day, completed_bar_cutoff, trading_day, loc
 BENCHMARK = 'sh000300'
 SCORE_METHOD = 'decision-time-v2'
 QUICK_SCORE_METHOD = 'decision-time-v2-q5'
+US_SCORE_METHOD = 'decision-time-v3-us'
+US_QUICK_SCORE_METHOD = 'decision-time-v3-us-q5'
+# Resolve the active method per symbol for every score reader, including joins.
+# SQL always uses the registry alias r. Non-US evidence keeps its original method.
+METHOD_SQL = "CASE WHEN r.symbol GLOB 'US:*' THEN ? ELSE ? END"
+
 QUICK_HORIZON_DAYS = 5
 SAMPLING_METHOD = 'entry-date-cohort-v1'
 # Blockers that come from the model's judgment, as opposed to data completeness or price rules.
 RESEARCH_BLOCKERS = ('RESEARCH_VETO', 'MODEL_NOT_READY')
+
+
+def score_method(method, symbol):
+    if symbol.startswith('US:'):
+        return {SCORE_METHOD: US_SCORE_METHOD, QUICK_SCORE_METHOD: US_QUICK_SCORE_METHOD}.get(method, method)
+    return method
+
+
+def method_params(method):
+    return score_method(method, 'US:'), method
 
 
 def encode(value):
@@ -152,11 +168,35 @@ def _benchmark_bars(store):
     return {b['date']: (b['open'], b['close'], b['high'], b['low']) for b in json.loads(row[0]).get('bars', [])}
 
 
-def _global_bars(store, symbol):
-    row = store.db.execute('SELECT payload_json FROM global_market WHERE symbol=?', (symbol,)).fetchone()
+def _global_bars(store, symbol, at):
+    row = store.db.execute('SELECT checked_at,payload_json FROM global_market WHERE symbol=?', (symbol,)).fetchone()
     if not row:
         return {}
-    return {b['date']: b['price_micros'] for b in json.loads(row[0]).get('bars', [])}
+    us = symbol.startswith('US:')
+    try:
+        payload = json.loads(row['payload_json'])
+        if us:
+            from .us_calendar import prior_close
+            if (normalize_time(row['checked_at']) > at or payload.get('history_issue')
+                    or payload.get('history_status', 'OK') != 'OK'):
+                return {}
+            # A bar already present before its session closed cannot be a final close.
+            last_completed = prior_close(row['checked_at']).date().isoformat()
+        bars = payload.get('bars')
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return {}
+    if not isinstance(bars, list):
+        return {}
+    closes = {}
+    for bar in bars:
+        if not isinstance(bar, dict) or not isinstance(bar.get('date'), str):
+            continue
+        day = bar['date']
+        if day >= at[:10] or (us and day > last_completed):
+            continue
+        # Never silently choose between conflicting or duplicate closes.
+        closes[day] = None if us and day in closes else bar.get('price_micros')
+    return closes
 
 
 def _window(bars, as_of_day, days, created_at):
@@ -202,14 +242,24 @@ def score_row(row, bars, bench):
 
 
 def score_global_row(row, closes):
-    dates = sorted(d for d in closes if d > max(row['as_of_day'] or '', normalize_time(row['created_at'])[:10]))
-    if len(dates) <= row['horizon_days']:
-        return None
+    symbol = row['symbol'] if 'symbol' in row.keys() else ''
+    if symbol.startswith('US:'):
+        from .us_score_windows import expected_window
+        dates = expected_window(row)
+        if not dates or any(type(closes.get(day)) is not int or closes[day] <= 0 for day in dates):
+            return None
+    else:
+        dates = sorted(d for d in closes if d > max(row['as_of_day'] or '', normalize_time(row['created_at'])[:10]))
+        if len(dates) <= row['horizon_days']:
+            return None
     entry, exit_ = closes[dates[0]], closes[dates[row['horizon_days']]]
     ret = (exit_ / entry - 1) * 10000
-    return {'status': 'SCORED', 'entry_date': dates[0], 'exit_date': dates[row['horizon_days']],
-            'return_bps': round(ret, 1), 'excess_bps': round(ret, 1), 'method': SCORE_METHOD,
-            'decision_available_at': normalize_time(row['created_at']), 'basis': '美元收盘价，未计汇率和费用；预测诊断，非策略收益'}
+    result = {'status': 'SCORED', 'entry_date': dates[0], 'exit_date': dates[row['horizon_days']],
+              'return_bps': round(ret, 1), 'excess_bps': round(ret, 1), 'method': score_method(SCORE_METHOD, symbol),
+              'decision_available_at': normalize_time(row['created_at']), 'basis': '美元收盘价，未计汇率和费用；预测诊断，非策略收益'}
+    if symbol.startswith('US:'):
+        result.update(window_dates=list(dates), horizon_days=row['horizon_days'])
+    return result
 
 
 def score(store, config, at=None):
@@ -232,8 +282,9 @@ def _score(store, at, *, method, days=None):
     cache = {}
     scored = pending = unscorable = 0
     stale = normalize_time((datetime.fromisoformat(at) - timedelta(days=120)).isoformat())
-    rows = store.db.execute('''SELECT r.* FROM signal_registry r WHERE NOT EXISTS
-        (SELECT 1 FROM signal_scores s WHERE s.signal_id=r.id AND s.method=?) ORDER BY created_at''', (method,)).fetchall()
+    rows = store.db.execute(f'''SELECT r.* FROM signal_registry r WHERE r.created_at<=? AND NOT EXISTS
+        (SELECT 1 FROM signal_scores s WHERE s.signal_id=r.id AND s.method={METHOD_SQL})
+        ORDER BY created_at''', (at, *method_params(method))).fetchall()
     with store.db:
         for row in rows:
             if days is not None:
@@ -241,7 +292,7 @@ def _score(store, at, *, method, days=None):
             if row['route'] == 'global' or (row['route'] == 'portfolio' and not row['benchmark']):
                 key = ('g', row['symbol'])
                 if key not in cache:
-                    cache[key] = {d:v for d,v in _global_bars(store, row['symbol']).items() if d < at[:10]}
+                    cache[key] = _global_bars(store, row['symbol'], at)
                 result = score_global_row(row, cache[key]) if cache[key] else None
             else:
                 key = ('a', row['symbol'])
@@ -255,13 +306,15 @@ def _score(store, at, *, method, days=None):
                     pending += 1
                     continue
             status = result.pop('status')
+            current_method = score_method(method, row['symbol'])
+            result['method'] = current_method
             if method == QUICK_SCORE_METHOD:
-                result.update(method=method, horizon_days=QUICK_HORIZON_DAYS,
+                result.update(horizon_days=QUICK_HORIZON_DAYS,
                               auxiliary_only=True, approval_eligible=False)
             # The original registry and any v1 score remain untouched for audit/reversion.
             inserted = store.db.execute('INSERT OR IGNORE INTO signal_scores VALUES(?,?,?,?,?)',
-                                        (row['id'], method, status, encode(result), at)).rowcount
-            if method == QUICK_SCORE_METHOD and not inserted:
+                                        (row['id'], current_method, status, encode(result), at)).rowcount
+            if not inserted:
                 continue
             scored += status == 'SCORED'
             unscorable += status == 'UNSCORABLE'
@@ -273,7 +326,7 @@ def _score(store, at, *, method, days=None):
 def sample_horizon(sample, default=0):
     """Use the scored horizon; q5 never inherits the original registry horizon."""
     score = sample.get('score') or {}
-    if score.get('method') == QUICK_SCORE_METHOD:
+    if score.get('method') in (QUICK_SCORE_METHOD, US_QUICK_SCORE_METHOD):
         return QUICK_HORIZON_DAYS
     value = score.get('horizon_days', sample.get('horizon_days', default))
     return value if type(value) is int and value > 0 else default
@@ -347,9 +400,9 @@ def describe(samples, field='excess_bps'):
 
 
 def load(store, route, since=None, *, method=SCORE_METHOD, at=None):
-    sql = """SELECT r.*,s.score_json current_score FROM signal_registry r JOIN signal_scores s
-        ON s.signal_id=r.id AND s.method=? WHERE r.route=? AND s.status='SCORED'""" + (' AND r.created_at>=?' if since else '')
-    params = [method, route] + ([since] if since else [])
+    sql = f"""SELECT r.*,s.score_json current_score FROM signal_registry r JOIN signal_scores s
+        ON s.signal_id=r.id AND s.method={METHOD_SQL} WHERE r.route=? AND s.status='SCORED'""" + (' AND r.created_at>=?' if since else '')
+    params = [*method_params(method), route] + ([since] if since else [])
     if at is not None:
         at = normalize_time(at)
         sql += ' AND r.created_at<=? AND s.scored_at<=?'
@@ -424,7 +477,7 @@ def _comparisons(store, since, *, method, days, at=None):
         return dict(out)
     pooled = groups()
     builds = sorted({s.get('build_id') or 'UNKNOWN' for ss in cohorts.values() for s in ss})
-    return {'method': method, 'sampling_method': SAMPLING_METHOD, 'horizon_days': days, 'groups': pooled,
+    return {'method': method, 'us_method': score_method(method, 'US:'), 'sampling_method': SAMPLING_METHOD, 'horizon_days': days, 'groups': pooled,
             'by_build': {b: groups(b) for b in builds}, 'mixed_builds': len(builds) > 1,
             'notice': '汇总仅作描述；按路线和期限先选不重叠入场日期批次，同日全部标的保留，以该批最晚退出日为下批边界，再聚类和分组。'
                       '每日滚动样本另保留全部重叠；跨期限汇总仍合并重叠时间簇。少于30簇不显示区间。'
@@ -449,10 +502,10 @@ def trading_gate_counts(store, start, end):
 
 
 def registry_counts(store, *, method=SCORE_METHOD, at=None):
-    sql = '''SELECT r.route,
+    sql = f'''SELECT r.route,
         coalesce(s.status,'OPEN') current_status,count(*) n FROM signal_registry r LEFT JOIN signal_scores s
-        ON s.signal_id=r.id AND s.method=?'''
-    params = [method]
+        ON s.signal_id=r.id AND s.method={METHOD_SQL}'''
+    params = list(method_params(method))
     if at is not None:
         at = normalize_time(at)
         sql += ' AND s.scored_at<=? WHERE r.created_at<=?'

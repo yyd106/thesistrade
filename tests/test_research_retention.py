@@ -49,7 +49,7 @@ class ResearchRetentionTest(unittest.TestCase):
             CREATE TABLE global_orders(plan_id);
             CREATE TABLE global_lots(symbol,qty);
             CREATE TABLE experiment_pairs(snapshot_id);
-            CREATE TABLE signal_registry(id,route,source_id);
+            CREATE TABLE signal_registry(id,route,source_id,symbol);
             CREATE TABLE signal_scores(signal_id,method);
         """)
         self.db.execute(snapshot_retention.LEGACY_TRIGGER)
@@ -180,7 +180,7 @@ class ResearchRetentionTest(unittest.TestCase):
         ambiguous = self.create_prompt('ambiguous')
         self.db.execute("""INSERT INTO plans SELECT 'extra',study_id,activated_at,valid_until,payload_json,status,symbol FROM plans WHERE id='ambiguous'""")
         last = self.create_prompt('held')
-        self.db.execute('INSERT INTO signal_registry VALUES(?,?,?)', ('open','watchlist','held'))
+        self.db.execute('INSERT INTO signal_registry VALUES(?,?,?,?)', ('open','watchlist','held','t'))
         self.db.commit()
         staged = last.with_name('.retention-pending-prompt.txt')
         last.rename(staged)
@@ -292,7 +292,7 @@ class ResearchRetentionTest(unittest.TestCase):
                             (identity,identity,OLD,OLD,'{}','ACTIVE' if identity == 'active' else 'SUPERSEDED','t'))
         self.db.execute("INSERT INTO paper_orders VALUES('order')")
         self.db.execute("INSERT INTO experiment_pairs VALUES('experiment')")
-        self.db.execute("INSERT INTO signal_registry VALUES('signal','watchlist','scoring')")
+        self.db.execute("INSERT INTO signal_registry VALUES('signal','watchlist','scoring','t')")
         self.db.commit()
         dry = self.run_batch()['snapshot_bodies']
         self.assertEqual((dry['eligible'],dry['expired']),(1,0))

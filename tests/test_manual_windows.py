@@ -101,8 +101,12 @@ class WindowTests(unittest.TestCase):
             return {'batch_id':batch['id'],'status':'READY'}
         def study(symbol,batch):
             calls.append('A')
+            with self.store.db:
+                self.store.db.execute("INSERT INTO snapshots VALUES('X1',?,?,?,?,?,?)",(batch,symbol,self.morning,self.morning,'test','{}'))
+                self.store.db.execute("INSERT INTO studies VALUES('S1','X1',?,?,'SUCCEEDED','{}')",(symbol,self.morning))
+                self.store.db.execute("INSERT INTO plans VALUES('A1','S1',?,?,?,'ACTIVE','test','{}')",(symbol,self.morning,when(self.day,'21:00')))
             return {'status':'SUCCEEDED','plan_id':'A1','study_id':'S1'}
-        def global_run(store,config,*,only_symbols):
+        def global_run(store,config,*,only_symbols,window_open):
             self.assertEqual(only_symbols,{'US:AAPL'})
             calls.append('US')
             if slow_us:
@@ -246,7 +250,7 @@ class WindowTests(unittest.TestCase):
         def confirm(store,config):
             receipt={'bundle_id':'D22','status':'ACCEPTED'}
             with store.db:put(store,'last_upload',{'at':timestamp[0],'bundle_id':'D22','result':receipt})
-        def timeout(store,config,*,only_symbols):
+        def timeout(store,config,*,only_symbols,window_open):
             self.assertEqual(only_symbols,set(us_names))
             self.assertEqual(windows.checkpoint(store,self.key)['a_cloud_ack_at'],when(self.day,'09:10'))
             timestamp[0]=when(self.day,'10:05')

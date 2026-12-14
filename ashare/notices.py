@@ -278,24 +278,38 @@ def decide(store, nid, action, user, at=None, *, expected_hash=None, authority=N
         return get(store, nid)
 
 
-def open_for_display(store, limit=20):
-    out = []
+def display_page(store, *, queue='all', limit=20, offset=0):
+    """Prioritize active approvals even when older ordinary notices fill many pages."""
+    from . import approvals
+    if queue not in ('all', 'approvals', 'other') or not 1 <= limit <= 100 or not 0 <= offset < 2**63:
+        raise ValueError('通知分页参数无效')
     at = now()
-    for r in store.db.execute("SELECT * FROM notices WHERE status='OPEN' ORDER BY created_at"):
-        item = {k: r[k] for k in DISPLAY if k != 'deadline'}
-        payload = json.loads(r['payload_json'] or '{}')
-        item['deadline'] = payload.get('deadline')
-        if payload.get('approval_request'):
-            from . import approvals
-            item['approval_request'] = approvals.envelope(store, payload['approval_request']['id'])
+    # Rank against the immutable request. A missing/expired request must never
+    # become an ordinary decision without its approval envelope.
+    sql = """SELECT n.*,r.id AS request_id FROM notices n
+        LEFT JOIN approval_requests r ON r.id=json_extract(n.payload_json,'$.approval_request.id')
+        WHERE n.status='OPEN' AND (
+            (? <> 'other' AND r.created_at<=? AND r.expires_at>?)
+            OR (? <> 'approvals' AND json_extract(n.payload_json,'$.approval_request') IS NULL))
+        ORDER BY r.id IS NULL,r.expires_at,n.created_at,n.rowid
+        LIMIT ? OFFSET ?"""
+    rows = store.db.execute(sql, (queue, at, at, queue, limit + 1, offset)).fetchall()
+    out = []
+    for row in rows[:limit]:
+        item = {k: row[k] for k in DISPLAY if k != 'deadline'}
+        item['deadline'] = json.loads(row['payload_json'] or '{}').get('deadline')
+        if row['request_id']:
+            item['approval_request'] = approvals.envelope(store, row['request_id'])
             item['deadline'] = item['approval_request']['expires_at']
             if item['deadline'] <= at:
-                continue  # Expired requests stay in the audit history, outside the active decision queue.
+                continue
             item['body'] = '请核对以下完整审批内容；批准后仍需按已批准的内容执行。'
         out.append(item)
-        if len(out) >= limit:
-            break
-    return out
+    return {'items': out, 'offset': offset, 'limit': limit, 'has_more': len(rows) > limit}
+
+
+def open_for_display(store, limit=20):
+    return display_page(store, limit=limit)['items']
 
 
 def export(store):

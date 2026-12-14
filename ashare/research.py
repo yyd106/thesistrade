@@ -8,7 +8,7 @@ from pathlib import Path
 from . import sources
 from .calendar import local, previous_trading_day,last_completed_day
 from .finance import PaperLedger
-from .model import SCHEMA, TRADER_SCHEMA, run_json, validate_result
+from .model import ModelRouteUnavailable, SCHEMA, TRADER_SCHEMA, run_json, validate_result
 from .storage import digest, now, normalize_time, json_write
 from . import materiality, fundamentals
 
@@ -20,6 +20,7 @@ def encode(value):
 
 
 def begin_batch(store, config, key=None):
+    from .sec_source import public_config
     bid = uuid.uuid4().hex
     key = key or 'collect:'+bid
     prior = store.db.execute('SELECT b.* FROM batches b JOIN runs r ON r.id=b.id WHERE r.job_key=?',(key,)).fetchone()
@@ -28,7 +29,7 @@ def begin_batch(store, config, key=None):
     stamp=now()
     with store.db:
         store.db.execute("INSERT INTO runs(id,job_key,kind,started_at,status) VALUES(?,?,'collect',?,'RUNNING')",(bid,key,stamp))
-        store.db.execute("INSERT INTO batches VALUES(?,?,NULL,'FETCHING',?)",(bid,stamp,encode(config)))
+        store.db.execute("INSERT INTO batches VALUES(?,?,NULL,'FETCHING',?)",(bid,stamp,encode(public_config(config))))
     return {'id':bid,'created_at':stamp},True
 
 
@@ -38,10 +39,11 @@ def collect_batch(store,config,key=None,on_ready=None):
         return {'batch_id':batch['id'],'status':'ALREADY_DONE'}
     bid=batch['id']
     from .pipeline import collect
+    from .manual_windows import WindowEnded
     from .connectivity import Offline
     try:
         collect(store,bid,config,on_ready=lambda item: finish_stock(store,bid,item,on_ready))
-    except Offline as exc:
+    except (Offline, ModelRouteUnavailable, WindowEnded) as exc:
         # Stocks finished before the outage keep this batch; the rest keep their previous one.
         with store.db:
             store.db.execute("UPDATE batches SET finished_at=?,status='PARTIAL' WHERE id=?",(now(),bid))
@@ -449,6 +451,7 @@ def build_prompt(packet,config):
 def study(store,config,packet,use_model=True,model_fn=None,at=None):
     old=store.db.execute('SELECT * FROM studies WHERE snapshot_id=?',(packet['snapshot_id'],)).fetchone()
     if old:return {'study_id':old['id'],'status':'ALREADY_DONE'}
+    failure = {}
     rid=uuid.uuid4().hex;folder=store.root/'workflow'/'research'/rid
     try:
         if not use_model or not config['model_enabled']:raise RuntimeError('本轮未启用模型')
@@ -468,6 +471,8 @@ def study(store,config,packet,use_model=True,model_fn=None,at=None):
         store.record_attempt('research_analysis',packet['symbol'],'OK',run_id=rid,at=at)
     except Exception as e:
         model_status='DEFERRED'
+        if isinstance(e, ModelRouteUnavailable):
+            failure['failure_code'] = e.code
         store.record_attempt('research_analysis',packet['symbol'],'FAILED',str(e),run_id=rid,at=at)
         result={'summary':'本次研究尚未完成','stocks':[{'symbol':packet['symbol'],'action':'INSUFFICIENT_DATA','analysis':'本次研究尚未完成，请等待更新后再判断。',
             'facts':[],'counterpoints':[],'missing_fields':[],'next_checks':[]}]}
@@ -512,7 +517,7 @@ def study(store,config,packet,use_model=True,model_fn=None,at=None):
             from .evaluation import register_plan
             register_plan(store,config,pid,packet['symbol'],stamp,plan,result['stocks'][0])
     json_write(folder/'result.json',result);json_write(folder/'plan.json',{'plan_id':pid,'activated_at':stamp,'valid_until':expiry,**plan})
-    return {'study_id':rid,'snapshot_id':packet['snapshot_id'],'plan_id':pid,'status':model_status,'plan_kind':plan['kind'],
+    return {**failure,'study_id':rid,'snapshot_id':packet['snapshot_id'],'plan_id':pid,'status':model_status,'plan_kind':plan['kind'],
         'learning':{k:v for k,v in packet.get('learning',{}).items() if k!='new_chunk_ids'}}
 
 

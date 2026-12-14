@@ -223,7 +223,7 @@ class HistoricalAuthorizationTests(SourceFixture):
         self.assertIn('不是研究WAIT', result['limitations'])
         self.assertEqual(self.store.db.execute("SELECT value FROM service_state WHERE key='shadow_current_v2'").fetchone()[0], 'old-run')
         self.assertEqual(old, [tuple(r) for r in self.store.db.execute("SELECT * FROM shadow_days_v2 WHERE run_id='old-run'")])
-        self.assertEqual(shadow.status(self.store)['method'], 'opening-evidence-v3')
+        self.assertEqual(shadow.status(self.store)['method'], 'opening-evidence-v4')
         self.assertEqual(shadow.run(self.store, cfg, '2026-09-15T12:00:00+00:00')['days'], [])
 
 

@@ -1,20 +1,43 @@
 """Cloud UI combines signed research summaries with authoritative live accounting."""
-import copy,json
+import json
 from .storage import now
 from .cloud_runtime import value,lease
 from .calendar import phase,CALENDAR_VERSION
 
 
 def add_strategy_times(store,result):
-    times={}
-    for row in store.db.execute('SELECT created_at,payload_json FROM portfolio_decisions ORDER BY created_at DESC,rowid DESC'):
-        for d in json.loads(row['payload_json']).get('decisions',[]):times.setdefault(d['symbol'],row['created_at'])
-    for w in result.get('watchlist',[]):w['last_strategy_updated_at']=times.get(w['symbol'])
-    for w in result.get('observation',{}).get('items',[]):w['last_strategy_updated_at']=times.get(w['asset'])
+    targets = [(item, item['symbol']) for item in result.get('watchlist', [])]
+    targets.extend((item, item['asset']) for item in result.get('observation', {}).get('items', []))
+    missing = {symbol for _, symbol in targets}
+    if not missing:
+        return result
+    times = {}
+    # Sort only small keys rather than carrying all historical JSON through
+    # SQLite's sorter. Keep the cursor open so lookups share its read snapshot.
+    for rid, stamp in store.db.execute('SELECT rowid,created_at FROM portfolio_decisions ORDER BY created_at DESC,rowid DESC'):
+        payload = store.db.execute('SELECT payload_json FROM portfolio_decisions WHERE rowid=?', (rid,)).fetchone()[0]
+        for decision in json.loads(payload).get('decisions', []):
+            symbol = decision['symbol']
+            if symbol in missing:
+                times[symbol] = stamp
+                missing.remove(symbol)
+        if not missing:
+            break
+    for item, symbol in targets:
+        item['last_strategy_updated_at'] = times.get(symbol)
     return result
 
 
-def status(store,config):
+def stock_projection(store, config, at, watchlist, industry, positions, followups):
+    """Keep the same live restrictions as the overview, without its other panels."""
+    from .exposure import display_buy_gates
+    result = {'at': at, 'watchlist': watchlist, 'industry': industry, 'portfolio': positions,
+              'followups': followups or {'items': [], 'today_failures': [], 'owners': {}}}
+    display_buy_gates(result, store, config, at)
+    return add_strategy_times(store, result)
+
+
+def status(store,config,*,stock_symbol=None):
     from . import __version__
     from .paper import account
     from .portfolio_risk import state
@@ -30,7 +53,8 @@ def status(store,config):
     from .stock_scope import effective_config
     config = effective_config(store, config)
     at=now();a=account(store,at);a['risk']=state(store);a['investment_policy']=public(config)
-    cache=copy.deepcopy(value(store,'display',{}))
+    # value() already decodes a fresh JSON object per request.
+    cache=value(store,'display',{})
     if not cache:
         # No public account setup is available before the signed migration completes.
         raise ValueError('等待本地研究端完成首次策略同步')
@@ -52,10 +76,11 @@ def status(store,config):
         from .observation import view as observation_view
         allowed_cn = a_share_symbols(store,config,at)
         cache['watchlist']=[w for w in cache['watchlist'] if w['symbol'] in allowed_cn]
-        incoming={w['asset']:w.get('company_news',[]) for w in cache['observation']['items']}
-        cache['observation']=observation_view(store,at,config)
-        for w in cache['observation']['items']:
-            w['company_news']=incoming.get(w['asset'],[])
+        if stock_symbol is None:
+            incoming={w['asset']:w.get('company_news',[]) for w in cache['observation']['items']}
+            cache['observation']=observation_view(store,at,config)
+            for w in cache['observation']['items']:
+                w['company_news']=incoming.get(w['asset'],[])
         cache['dynamic']={'enabled':False,'items':[],'recent_news':[],'fills':[],'global':{'items':[]},'state':{},'balance':{}}
         cache['industry']={}
     from .research_only import contains
@@ -64,6 +89,8 @@ def status(store,config):
     from .industry_presentation import current
     cache['industry']=current(cache.get('industry'),at,signed=value(store,'research_membership') or {},
         research_lease=lease(store,config,at),revoked=value(store,'invalidated_keys'),revoked_at=value(store,'invalidated_at'))
+    if stock_symbol is not None:
+        cache['watchlist']=[w for w in cache['watchlist'] if w['symbol']==stock_symbol]
     for w in cache['watchlist']:
         from .research_only import contains
         w['research_only']=contains(store,config,w['symbol'])
@@ -74,6 +101,9 @@ def status(store,config):
         if row:w['last_decision']['buy_blockers']=json.loads(row['payload_json']).get('input_buy_blockers',[])
         p=w.get('plan')
         if p:p['effective_status']='EXPIRED' if p['valid_until']<=at else p['status']
+    if stock_symbol is not None:
+        return stock_projection(store,config,at,cache['watchlist'],cache['industry'],
+                                portfolio(store,config,a,at),cache.get('followups'))
     held=balance(store,at)['positions']
     for item in cache['observation']['items']:
         item['spot_quote']=latest(store,item['asset'],at);item['position']=held.get(item['asset'])
@@ -92,13 +122,14 @@ def status(store,config):
     from .review_presentation import refresh_accounting
     refresh_accounting(store, cache['reviews'])
     result={**cache,'version':__version__,'at':at,'mode':'paper','live_execution':False,'model_auth':'LOCAL_RESEARCH','deployment_role':'cloud',
+      'research_progress':value(store,'display_research_progress') if config.get('manual_stock_scope') else None,
       'research_lease':lease(store,config,at),'scheduler_enabled':config['scheduler_enabled'],'calendar':CALENDAR_VERSION,'market_phase':phase(at),
       'account':a,'portfolio':portfolio(store,config,a,at),'trade_effects':trade_effects(store,config,at),'portfolio_strategy':view(store,config,at),
-      'next_runs':next_runs(config,at),'active_jobs':[dict(r) for r in store.db.execute("SELECT * FROM jobs WHERE status IN ('PENDING','RUNNING') ORDER BY scheduled_at")],
+      'next_runs':[r for r in next_runs(config,at) if r['kind']=='slot'],'active_jobs':[dict(r) for r in store.db.execute("SELECT * FROM jobs WHERE status IN ('PENDING','RUNNING') ORDER BY scheduled_at")],
       'jobs':[dict(r) for r in store.db.execute('SELECT * FROM jobs ORDER BY scheduled_at DESC LIMIT 20')],
       'decisions':[dict(r) for r in store.db.execute('SELECT * FROM decisions WHERE EXISTS(SELECT 1 FROM paper_orders o WHERE o.decision_id=decisions.id) ORDER BY at DESC LIMIT 30')],
       'fills':[dict(r) for r in store.db.execute('SELECT * FROM paper_fills ORDER BY recorded_at DESC LIMIT 20')],
-      'state':dict(store.db.execute('SELECT key,value FROM service_state')),'source_checks':[],'background_failures':[],'documents':0,'snapshots':0,
+      'state':dict(store.db.execute('SELECT key,value FROM service_state')),'source_checks':[],'background_failures':[],'documents':None,'snapshots':None,
       'notices':open_notices(store),'withdrawals':withdrawal_status(store,config,at),
       'strategy_freshness':freshness_view(store,config,at)}
     result=add_strategy_times(store,result)

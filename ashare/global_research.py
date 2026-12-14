@@ -3,7 +3,9 @@ import json
 from datetime import datetime, timedelta
 from .storage import now, normalize_time, digest, json_write
 from .investment_policy import VERSION, FIXED, enabled
-from .global_market import targets, latest, fresh, refresh
+from .global_market import targets, latest, fresh, refresh, history_problem
+from .us_calendar import covers_session
+from .sec_source import status_label
 
 RESEARCH_CONTRACT_VERSION = 'asset-evidence-v2'
 
@@ -131,7 +133,7 @@ def renewable_analysis(store, config, symbol, fingerprint, at):
     return (row['id'],old,normalize_time(deadline.isoformat())) if datetime.fromisoformat(origin)<=datetime.fromisoformat(at)<deadline else None
 
 
-def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbols=None):
+def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbols=None, window_open=None):
     if not enabled(config):
         return {'status': 'DISABLED'}
     at = normalize_time(at or now())
@@ -168,14 +170,17 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
             macro_refresh_failed = True
         at = max(at, normalize_time(now()))
     base_mid = method(store, config, at)
-    from .model import run_json
+    from .model import run_json, ModelRouteUnavailable
     from .research import model_record, record_build
     build_parts = record_build(store, config, at)
     model_fn = model_fn or run_json
     ranked = sorted(selected.values(), key=lambda i: (not i.get('protected'), i.get('pool_tier') != 'FOCUS', i['asset']))
     calls = 0
+    failure_code = None
     results = []
     for item in ranked:
+        if window_open and not window_open():
+            break
         symbol = item['asset']
         row = (store.db.execute('SELECT * FROM global_market WHERE symbol=? AND checked_at<=?',(symbol,at))
                if manual else store.db.execute('SELECT * FROM global_market WHERE symbol=?',(symbol,))).fetchone()
@@ -209,12 +214,21 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
         adopted = guidance(store, 'global', symbol, at)
         inputs = ['research-input-v2', bars, causes, mid, build_parts, adopted, company]
         quote_available = data.get('status') == 'OK'
+        history_issue = None
+        if symbol.startswith('US:'):
+            history_issue = history_problem(bars, at)
+            if data.get('history_status', 'OK') != 'OK':
+                history_issue = data.get('history_issue') or history_issue or '本次美股日线未取得'
+            if history_issue:
+                bars = []  # Never derive levels or trend from an unusable sample.
+                quote_available = False
+            inputs += ['verified-us-sessions-v1', history_issue]
         if manual:
-            quote_available = quote_available and data.get('history_status')!='MISSING' and not (market and (market.get('status')=='DEFERRED' or symbol in (market.get('errors') or {})))
-            inputs += [stock_scope.FEATURE,'issuer-evidence-v2',quote_available,data.get('history_basis','provider daily closes')]
+            quote_available = quote_available and not (market and (market.get('status')=='DEFERRED' or symbol in (market.get('errors') or {})))
+            inputs += [stock_scope.FEATURE,'issuer-evidence-v3',quote_available,data.get('history_basis','provider daily closes')]
             if fetch_quotes:
                 status = 'BLOCKED_BY_FX' if market and market.get('status')=='DEFERRED' else 'OK' if quote_available else 'FAILED'
-                if status=='FAILED' and data.get('status')=='OK' and data.get('history_status')=='MISSING':
+                if status=='FAILED' and data.get('status')=='OK' and history_issue:
                     status = 'PARTIAL'
                 store.record_attempt('us_quote_history',symbol,status,at=at)
         if macro_context is not None:
@@ -222,12 +236,15 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
         fingerprint = digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))
         old = active_plan(store, symbol, at)
         pid = digest(symbol+':'+at+':'+fingerprint)[:24]
-        previous_status = json.loads(old['payload_json']).get('model_status') if old else None
+        old_payload = json.loads(old['payload_json']) if old else {}
+        previous_status = old_payload.get('model_status')
+        covered = (not symbol.startswith('US:') or old_payload.get('kind') != 'PAPER_TRADE'
+                   or covers_session(at, old['valid_until']))
         if manual and old and old['id']==pid and previous_status=='DEFERRED':
             # A retry in the same second addresses the exact same immutable observation.
             results.append({'symbol':symbol,'status':'DEFERRED','plan_id':pid})
             continue
-        if old and old['fingerprint'] == fingerprint and (not manual or previous_status!='DEFERRED'):
+        if old and covered and old['fingerprint'] == fingerprint and (not manual or previous_status!='DEFERRED'):
             # Cheap recheck updates execution eligibility, never extends old plan expiry.
             with store.db:
                 blockers = eligibility(store, old, item, at)
@@ -244,15 +261,28 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
         if macro_context is not None:
             packet['metal_macro_context'] = macro_context
         reuse = renewable_analysis(store,config,symbol,fingerprint,at) if manual and config.get('model_enabled') else None
+        if reuse and reuse[1].get('kind') == 'PAPER_TRADE' and not covers_session(at, reuse[2]):
+            # Extending the plan cannot extend the source study's original lifetime.
+            reuse = None
         if not reuse:json_write(folder/'input.json', packet)
+        expiry = normalize_time((datetime.fromisoformat(at) + timedelta(hours=12)).isoformat())
         blockers = []
+        if symbol.startswith('US:') and not covers_session(at, expiry):
+            blockers.append('美股交易日历未覆盖预期执行时段')
+        fundamentals = company.get('fundamentals', {})
+        sec_status = fundamentals.get('source_status')
+        if not sec_status or sec_status == 'READY':
+            sec_status = fundamentals.get('status', 'MISSING')
+        if company and sec_status != 'READY':
+            blockers.append(status_label(sec_status))
         if company and not company['evidence']:blockers.append('近期公司披露正文尚未进入研究')
-        if company and company['fundamentals'].get('status')!='READY':blockers.append('公司财务与披露尚未补齐')
-        if len(bars) < 20:
+        if history_issue:
+            blockers.append(history_issue)
+        elif len(bars) < 20:
             blockers.append('历史样本不足20个日观测，继续积累')
         if not manual and symbol not in FIXED and not causes:
             blockers.append('缺少仍有效的独立产业影响证据')
-        if not quote_available:
+        if not quote_available and (not history_issue or data.get('status') != 'OK'):
             blockers.append('行情来源未就绪')
         analysis = {'stance': 'WAIT', 'thesis': '；'.join(blockers) or '等待本轮研究', 'counterpoints': [], 'holding_days': 5, 'evidence_ids': [], 'next_checks': []}
         status = 'NOT_NEEDED'
@@ -260,6 +290,8 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
             analysis = reuse[1]['analysis']
             status = 'SUCCEEDED'
         elif not blockers and config.get('model_enabled') and calls < (10 if manual else 8):
+            if window_open and not window_open():
+                break
             calls += 1
             try:
                 prompt = build_prompt(packet)
@@ -276,6 +308,8 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
                     raise ValueError('美股买入论据缺少该公司的披露原文引用')
                 status = 'SUCCEEDED'
             except Exception as exc:
+                if manual and isinstance(exc, ModelRouteUnavailable):
+                    failure_code = exc.code
                 analysis = {**analysis, 'stance': 'WAIT', 'thesis': '模型研究待补完：'+str(exc)[:160]}
                 blockers.append(analysis['thesis']);status = 'DEFERRED'
         elif not blockers:
@@ -283,10 +317,10 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
         prices = [b['price_micros'] for b in bars]
         from .strategy_math import global_trend
         trend = global_trend(prices)
-        if not trend:
+        if not trend and not history_issue:
             blockers.append('日级趋势条件未成立')
-        if analysis['stance'] != 'LONG':
-            blockers.append('研究结论等待')
+        if analysis['stance'] != 'LONG' and (not manual or status == 'SUCCEEDED'):
+            blockers.append('模型已完成研究，主动观望' if manual else '研究结论等待')
         # This is an explicit baseline hypothesis, not historical profit calibration.
         base = prices[-1] if prices else None
         levels = {'buy_low_micros': base*99//100, 'buy_high_micros': base*101//100,
@@ -300,8 +334,14 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
                    'max_position_pct': 5, 'model_status': status, 'history_count': len(bars),
                    'formula': '完整日观测趋势为正，上一日价±1%入场；6%止损/10%止盈基线，仍待前向验证',
                    'model': model_record(folder/'model') if status in ('SUCCEEDED', 'DEFERRED') else None, 'build': build_parts}
-        if manual:payload['scope_version']=stock_scope.FEATURE
-        expiry = normalize_time((datetime.fromisoformat(at)+timedelta(hours=12)).isoformat())
+        if symbol.startswith('US:'):
+            payload['trend_ok'] = bool(trend) and not history_issue
+            payload['formula'] = ('上一完整交易日的美元收盘价上下 1% 是提交买单的报价区间。'
+                                  '限价买单按后续报价计入滑点，可低于区间下限成交。'
+                                  '美元止损和止盈价仅供参考。实际退出按含买入费用的人民币持仓成本、'
+                                  '当前报价和汇率折算的人民币市值和账户止损止盈参数判断。')
+        if manual:
+            payload.update(scope_version=stock_scope.FEATURE, sec_status=sec_status)
         if reuse and status=='SUCCEEDED':
             prior_id, old_payload, research_expires = reuse
             payload.update(analysis_as_of=old_payload['analysis_as_of'],
@@ -321,7 +361,11 @@ def run(store, config, at=None, model_fn=None, fetch_quotes=True, *, only_symbol
             outcome = 'RENEWED_UNCHANGED' if payload.get('research_reuse') else status
             store.record_attempt('us_company_research',symbol,outcome,resource_key=pid,at=completed)
         results.append({'symbol': symbol, 'status': 'REUSED' if payload.get('research_reuse') else status, 'kind': payload['kind'], 'plan_id': pid})
+        if failure_code:
+            break
     result = {'status': 'SUCCEEDED', 'market': market, 'model_calls': calls, 'plans': results}
+    if failure_code:
+        result.update(status='DEFERRED', failure_code=failure_code)
     if use_macro and any(symbol in selected for symbol in ('GOLD', 'SILVER')):
         result['macro_market_failures'] = macro_failures
     return result

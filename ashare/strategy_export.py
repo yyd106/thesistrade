@@ -54,7 +54,7 @@ JSON_KEYS = {
                  'counterpoints evidence_ids notice analysis model build research_reuse previous_plan_id renewed_from'.split()),
     'global_plans': set('analysis_as_of analysis_finished_at research_contract kind blockers analysis thesis holding_days '
                         'holding_unit recheck_hours method_id event_fingerprint levels max_position_pct model_status '
-                        'history_count formula model build'.split()),
+                        'history_count formula model build sec_status'.split()),
     'dynamic_cases': set('news_id symbol name theme event_type direction novelty evidence direct_company_evidence '
                          'rationale reason thesis analysis counterpoints missing_fields next_checks causal_chain '
                          'impact business_link pricing priced_in invalidation history '
@@ -929,9 +929,14 @@ def _stock_reports(data):
             interval = _price_rule(plan, 'buy_low_cents', 'buy_high_cents', 100, '元')
             exits = _price_rule(plan, 'stop_cents', 'sell_cents', 100, '元')
         cap = plan.get('max_stock_pct', plan.get('max_position_pct'))
-        lines += ['- 入场价格区间：' + interval,
-                  '- 止损价 / 止盈价：' + exits,
+        us_stock = table == 'global_plans' and symbol.startswith('US:')
+        lines += [('- 提交买单的报价区间为 ' if us_stock else '- 入场价格区间：') + interval,
+                  ('- 美元参考止损价 / 止盈价为 ' if us_stock else '- 止损价 / 止盈价：') + exits,
                   '- 计划仓位上限：' + (f'{cap:g}%' if type(cap) in (int, float) else '未记录'), '']
+        if us_stock:
+            lines += ['限价买单按后续报价计入滑点，成交价可低于区间下限。'
+                      '实际止损和止盈按含买入费用的人民币持仓成本、当前报价和汇率折算的人民币市值及账户参数判断。'
+                      '美元参考价不直接触发卖出。', '']
         lines += _report_section('入场触发、限制与退出条件', [
             ('计划类别、公式及限制', _select_fields(plan, ('kind', 'research_only', 'notice', 'formula', 'blockers', 'research_gaps'))),
             ('止损止盈参数', _select_fields(plan, ('risk_parameters', 'stop_bps', 'take_profit_bps'))),

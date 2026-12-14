@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -9,10 +10,45 @@ import tempfile
 import time
 from pathlib import Path
 
+from .storage import digest, now
+
 MAX_SCAN_PAGES = 24
 MAX_PDF_BYTES = 20_000_000
 DOCUMENT_TIMEOUT = 90
 PAGE_TIMEOUT = 18
+
+
+def recognition_version():
+    """Invalidate local page verdicts on extractor, renderer, PDF parser or OS changes."""
+    import pypdf
+    module = Path(__file__)
+    helper = module.with_name('macos_pdf_ocr.js')
+    renderer = digest(helper.read_bytes()) if helper.is_file() else 'unavailable'
+    return digest('|'.join((digest(module.read_bytes()), renderer,
+                            pypdf.__version__, sys.platform, platform.version())))
+
+
+class LowConfidence(ValueError):
+    def __init__(self, page, reason):
+        self.page = page
+        super().__init__(f"第{page}页OCR{reason}，需核验原件")
+
+
+def extract_announcement(store, raw, extractor):
+    """Revalidate the download every time. Only a deterministic page failure is reusable."""
+    prefix = f'ocr:low:{digest(raw)}:{recognition_version()}:'
+    cached = store.db.execute("SELECT value FROM service_state WHERE key GLOB ? LIMIT 1",
+                              (prefix + '*',)).fetchone()
+    if cached:
+        raise ValueError(json.loads(cached[0])['reason'] + '（原件和识别版本未变，保留待人工核验）')
+    try:
+        return extractor(raw, allow_ocr=True)
+    except LowConfidence as exc:
+        # No recognized content is saved. Never reuse timeouts or renderer/network errors.
+        with store.db:
+            store.db.execute("INSERT OR REPLACE INTO service_state(key,value) VALUES(?,?)",
+                             (prefix + str(exc.page), json.dumps({'reason': str(exc), 'at': now()}, ensure_ascii=False)))
+        raise
 
 
 class ExtractedPages(list):
@@ -48,7 +84,7 @@ def checked_text(lines, page):
             raise ValueError("OCR置信度异常")
         count = len(meaningful(text))
         if count and confidence < 0.65:
-            raise ValueError(f"第{page}页OCR含低置信文字，需核验原件")
+            raise LowConfidence(page, "含低置信文字")
         if text.strip():
             result.append(text.strip())
         total += count
@@ -56,7 +92,7 @@ def checked_text(lines, page):
     body = '\n'.join(result)
     letters = {ch.casefold() for ch in body if ch.isalpha()}
     if total < 12 or len(letters) < 4 or weighted / total < 0.85:
-        raise ValueError(f"第{page}页OCR内容或置信度不足，需核验原件")
+        raise LowConfidence(page, "内容或置信度不足")
     return body
 
 

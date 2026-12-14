@@ -86,7 +86,7 @@ def _prepare(path, changes, reason, setup=False):
     from .pipeline import load_config
     from .build import info
     before = load_config(path, configure_model=False)
-    changed = {**raw, **changes}
+    changed = journal.apply_entries(raw, entries)
     fd, temporary = tempfile.mkstemp(prefix='.config-check-', suffix='.json', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as handle:
@@ -175,7 +175,7 @@ def apply(config_path, changes, *, reason, approved_by=None, approval_id=None, d
                     from .research_only import activate_inside, configured
                     activate_inside(store, configured(prepared['checked']), operation_id,config=prepared['checked'])
                 payload = {k: prepared[k] for k in ('entries', 'snapshot', 'before_sha', 'after_sha', 'build_before', 'build_after')}
-                payload.update(at=now(), reason=reason.strip(), actor=receipt.get('actor') if receipt else None,
+                payload.update(encoding='entry-order-v1', at=now(), reason=reason.strip(), actor=receipt.get('actor') if receipt else None,
                                approval_id=approval_id)
                 store.db.execute('''INSERT INTO config_apply_journal
                     (id,subject_id,approval_id,status,created_at,completed_at,payload_json) VALUES(?,?,?,?,?,?,?)''',

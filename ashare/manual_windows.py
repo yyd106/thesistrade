@@ -3,6 +3,7 @@ import json
 from datetime import timedelta
 
 from .calendar import local, trading_day
+from .model import ModelRouteUnavailable
 from .storage import now, normalize_time
 
 
@@ -10,6 +11,31 @@ PREFIX = 'cycle:manual-stocks:'
 TRADING_TIMES = ('08:00', '12:00', '20:00')
 REST_TIMES = ('20:00',)
 WINDOW_COMMANDS = {'collect','cycle','research','repair','global_research','industry_research','dynamic_cycle','portfolio_strategy'}
+
+
+class WindowEnded(RuntimeError):
+    """Stop work without invalidating stocks already completed in the batch."""
+
+
+def invalidate_expired(store, state, at):
+    # A committed decision always retries by the same id. Only uncommitted
+    # references can be replaced, including US work after the morning A receipt.
+    from .us_calendar import covers_session
+    markets = ('US',) if state.get('decision_id') else ('A', 'US')
+    for market in markets:
+        table, start = ('plans', 'activated_at') if market == 'A' else ('global_plans', 'created_at')
+        for symbol, pid in list(state['plans'][market].items()):
+            if symbol in state['research_only']:
+                continue
+            row = store.db.execute(f"""SELECT valid_until,payload_json FROM {table}
+                WHERE id=? AND symbol=? AND status='ACTIVE' AND {start}<=? AND valid_until>?""",
+                (pid, symbol, at, at)).fetchone()
+            if row and (market == 'A' or json.loads(row['payload_json']).get('kind') != 'PAPER_TRADE'
+                        or covers_session(at, row['valid_until'])):
+                continue
+            del state['plans'][market][symbol]
+            for name in (('us_rechecked_at','us_outcomes') if market=='US' else ('a_batches',)):
+                state.setdefault(name, {}).pop(symbol, None)
 
 
 def times(day):
@@ -75,6 +101,8 @@ def acknowledged_at(store, decision_id):
 def bind_decision(store, key, decision_id, decisions, completed):
     """Called in the same transaction that activates the portfolio decision."""
     state = checkpoint(store, key)
+    if state.get('scheduled_at') and not can_start(state['scheduled_at'], completed):
+        raise WindowEnded('组合生成时研究窗口已过')
     sources = {(d['route'],d['symbol']): d for d in decisions}
     for market, route in (('A','watchlist'),('US','global')):
         for symbol in state['expected'][market]:
@@ -85,6 +113,10 @@ def bind_decision(store, key, decision_id, decisions, completed):
                 if row.get('action') not in ('PAUSE','HOLD','REDUCE','EXIT') or row.get('can_increase') is not False:
                     raise ValueError('晨间美股不得新增买入：'+symbol)
                 continue
+            if market == 'US' and (row.get('can_increase') or row.get('action') == 'ALLOW'):
+                from .us_calendar import covers_session
+                if not covers_session(completed, row.get('source_valid_until')):
+                    raise ValueError('美股交易研究未覆盖执行时间：' + symbol)
             if (row.get('source_id') != state['plans'][market].get(symbol)
                     or (row.get('source_valid_until') or '') <= completed):
                 raise ValueError('组合未引用本窗口的有效研究：' + symbol)
@@ -118,11 +150,16 @@ def recover_pending(store, at, *, scheduler_enabled=True):
             return
         slot_keys = ','.join('?' for _ in slots)
         retries = store.db.execute(f"""SELECT id,status,scheduled_at,attempts,finished_at FROM jobs
-            WHERE id IN ({slot_keys}) AND status IN ('INTERRUPTED','DEFERRED') AND attempts<3""", slots).fetchall()
+            WHERE id IN ({slot_keys}) AND status IN ('INTERRUPTED','DEFERRED') AND attempts<12""", slots).fetchall()
         for row in retries:
             if not can_start(row['scheduled_at'],at):
                 continue
-            stage = checkpoint(store,row['id']).get('stage')
+            state = checkpoint(store,row['id'])
+            if row['attempts'] - state.get('routing_failures', 0) >= 3:
+                continue
+            stage = state.get('stage')
+            if stage == 'MODEL_BACKOFF' and today < local(state['next_retry_at']):
+                continue
             if row['status']=='DEFERRED' and stage in ('SCOPE_CHANGED','MISSED'):
                 continue
             retry_at = local(row['finished_at']) + timedelta(minutes=2) if row['finished_at'] else today
@@ -154,7 +191,19 @@ def run(store, config, key, research_stock):
     def result(status):
         return {'status': status, 'batch_id': state.get('batch_id'), 'studies': state['studies'],
                 'manual_window': {k:v for k,v in state.items() if k != 'studies'}}
+    def require_window():
+        if not can_start(stamp, now()):
+            raise WindowEnded('研究窗口已过')
+
+    def pause_model():
+        count = state.get('routing_failures', 0) + 1
+        retry = local(now()) + timedelta(minutes=(2, 4, 8, 15)[min(count-1, 3)])
+        state.update(routing_failures=count, next_retry_at=normalize_time(retry.isoformat()))
+        persist('MODEL_BACKOFF' if can_start(stamp, retry) and count < 12 else 'MISSED')
+        return result('DEFERRED')
+
     def research_us():
+        require_window()
         remaining = set(expected['US'])-state['plans']['US'].keys()
         if remaining:
             # The initial A-share collection intentionally omitted US news on morning runs.
@@ -164,7 +213,9 @@ def run(store, config, key, research_stock):
                 state['us_news_checked_at'] = now()
             try:
                 with task_lock(store.root,'global_research'):
-                    us = global_research.run(store,config,only_symbols=remaining)
+                    require_window()
+                    us = global_research.run(store, config, only_symbols=remaining,
+                                             window_open=lambda: can_start(stamp, now()))
             except Exception as exc:
                 store.record_attempt('us_research_batch','MARKET','FAILED',type(exc).__name__,at=now())
                 raise
@@ -175,6 +226,10 @@ def run(store, config, key, research_stock):
                     state['us_rechecked_at'][symbol] = now()
                     original = store.db.execute("SELECT json_extract(payload_json,'$.model_status') FROM global_plans WHERE id=?",(item['plan_id'],)).fetchone()
                     state['us_outcomes'][symbol] = (original[0] if original else None) or item['status']
+            require_window()
+            if us.get('failure_code') == ModelRouteUnavailable.code:
+                state['us_stage'] = 'INCOMPLETE'
+                raise ModelRouteUnavailable()
         complete = set(state['plans']['US'])==set(expected['US'])
         gaps = [s for s, outcome in state['us_outcomes'].items() if outcome in ('NOT_NEEDED','DEFERRED')]
         state['us_data_gaps'] = sorted(gaps)
@@ -193,6 +248,11 @@ def run(store, config, key, research_stock):
             state.setdefault('rejected_decisions',[]).append(state['decision_id'])
             state['decision_id'] = None
             persist('PORTFOLIO_DEFERRED')
+    if state['stage'] == 'MODEL_BACKOFF' and local(now()) < local(state['next_retry_at']):
+        return result('DEFERRED')
+    state.pop('next_retry_at', None)
+    if not state.get('decision_id') or (state['a_priority'] and state.get('cloud_ack_at')):
+        invalidate_expired(store, state, now())
     if not state.get('decision_id'):
         if not can_start(stamp, now()):
             persist('MISSED')
@@ -205,6 +265,7 @@ def run(store, config, key, research_stock):
                 def ready(symbol):
                     if symbol not in expected['A'] or symbol in state['plans']['A']:
                         return
+                    require_window()
                     batch = store.db.execute('SELECT id FROM runs WHERE job_key=?', (batch_key,)).fetchone()[0]
                     with task_lock(store.root,'research-'+symbol):
                         item = research_stock(symbol,batch)
@@ -213,12 +274,20 @@ def run(store, config, key, research_stock):
                         state['plans']['A'][symbol] = item['plan_id']
                         state['a_batches'][symbol] = batch
                     persist('COLLECTING')
-                batch_config = {**config,'_manual_news_market':'A'} if state['a_priority'] else config
+                    if item.get('failure_code') == ModelRouteUnavailable.code:
+                        raise ModelRouteUnavailable()
+                    require_window()
+                batch_config = {**config, '_manual_completed_symbols': sorted(state['plans']['A'])}
+                if state['a_priority']:
+                    batch_config['_manual_news_market'] = 'A'
                 batch = collect_batch(store,batch_config,batch_key,ready)
                 state.update(batch_id=batch['batch_id'], collection_status=batch['status'])
                 persist('A_RESEARCHED')
             try:
+                require_window()
                 us_complete = state['a_priority'] or research_us()
+            except (WindowEnded, ModelRouteUnavailable):
+                raise
             except Exception as exc:
                 state.update(us_stage='INCOMPLETE',us_error=type(exc).__name__)
                 us_complete = False
@@ -236,14 +305,22 @@ def run(store, config, key, research_stock):
                     return result('DEFERRED')
             try:
                 with task_lock(store.root,'portfolio_strategy'):
+                    require_window()
                     portfolio_strategy.run(store,config,window_key=key)
+            except (WindowEnded, ModelRouteUnavailable):
+                raise
             except Exception as exc:
                 store.record_attempt('manual_window_portfolio','MARKET','FAILED',type(exc).__name__,at=now())
             # The transaction may have committed even if a later audit-file write failed.
             state = checkpoint(store,key)
             if not state.get('decision_id'):
-                persist('PORTFOLIO_DEFERRED')
+                persist('PORTFOLIO_DEFERRED' if can_start(stamp, now()) else 'MISSED')
                 return result('DEFERRED')
+        except ModelRouteUnavailable:
+            return pause_model()
+        except WindowEnded:
+            persist('MISSED')
+            return result('DEFERRED')
         except Offline:
             persist('OFFLINE')
             return result('DEFERRED')
@@ -271,6 +348,11 @@ def run(store, config, key, research_stock):
     if state['a_priority']:
         try:
             complete = research_us()
+        except ModelRouteUnavailable:
+            return pause_model()
+        except WindowEnded:
+            persist('US_INCOMPLETE_AFTER_A')
+            return result('DEFERRED')
         except Exception as exc:
             state.update(us_stage='INCOMPLETE',us_error=type(exc).__name__)
             complete = False

@@ -77,3 +77,26 @@ assert.match(node('settings-feedback').textContent,/尚未生效/);
 assert.match(node('settings-feedback').textContent,/批准后由代理按回执实施/);
 assert.doesNotMatch(node('settings-feedback').textContent,/设置已保存/);
 console.log('Approval UI: complete verbatim contract, text-only markup, explicit confirmation/hash, expiry and pending settings passed.');
+
+// The explicit inbox can reopen a snoozed approval outside the automatic first page.
+node('notice-browser').open=true;
+get('initNoticeBrowser')();
+const pageNotice={...notice,id:'N-page2',title:'原样显示 TEST_ID <script>'};
+context.pageNotice=pageNotice;
+get("noticeLater.add(pageNotice.id);globalThis.reads=[];api.get=async path=>{reads.push(path);return {items:[pageNotice],limit:20,offset:20,has_more:false}}");
+await get('loadNoticePage')('approvals',20);
+assert.equal(get('reads[0]'),'/api/notices?queue=approvals&offset=20');
+assert.equal(node('notice-next').disabled,true);
+assert.equal(node('notice-prev').disabled,false);
+const entry=node('notice-list').children[0].children[0];
+assert.equal(entry.textContent,pageNotice.title);
+entry.events.click();
+assert.equal(node('notice-body').textContent,text);
+node('notice-actions').children.at(-1).events.click();
+assert.equal(node('notice-dialog').open,false);
+get('api.get=()=>new Promise(resolve=>{globalThis.reply=resolve})');
+const pending=get('loadNoticePage')('other',0);
+get("currentUser={role:'GUEST'};clearNotice();reply({items:[pageNotice],limit:20,offset:0,has_more:false})");
+await pending;
+assert.equal(node('notice-list').children.length,0);
+assert.equal(node('notice-inbox').hidden,true);

@@ -23,13 +23,13 @@ from .notices import open_for_display as open_notices
 from . import auth,__version__
 
 
-def status(config, *, overview=False, page_diagnostics=True):
+def status(config, *, overview=False, page_diagnostics=True, stock_symbol=None):
     store=Store(config['data_dir'])
     try:
         at=now()
         if config.get('deployment_role')=='cloud':
             from .cloud_dashboard import status as cloud_status
-            return cloud_status(store,config)
+            return cloud_status(store,config,stock_symbol=stock_symbol)
         from .investment_policy import enabled,seed,public
         from .stock_scope import enabled as manual_scope
         from .manual_windows import TRADING_TIMES, REST_TIMES
@@ -41,6 +41,7 @@ def status(config, *, overview=False, page_diagnostics=True):
         a['investment_policy']=public(config) if enabled(config) else None
         plans=[]
         for item in company_targets(store,config,at):
+            if stock_symbol is not None and item['symbol']!=stock_symbol:continue
             p=store.db.execute("SELECT p.*,s.snapshot_id,s.model_status,s.result_json FROM plans p JOIN studies s ON s.id=p.study_id WHERE p.symbol=? ORDER BY CASE WHEN p.status='ACTIVE' AND p.valid_until>? THEN 0 ELSE 1 END,p.activated_at DESC,p.rowid DESC LIMIT 1",(item['symbol'],now())).fetchone()
             plan=dict(p) if p else None
             if plan:
@@ -76,13 +77,17 @@ def status(config, *, overview=False, page_diagnostics=True):
                 'open_orders':[{k:o[k] for k in ('id','side','qty','filled_qty','limit_cents','status','created_at')}
                     for o in a['orders'] if o['symbol']==item['symbol'] and o.get('origin')!='dynamic'],
                 'latest_study':dict(latest) if latest else None,'last_research_at':successful,'quote':store.latest_quote(item['symbol'],at)})
+        from .followups import view as followup_view
+        from .cloud_dashboard import add_strategy_times,stock_projection
+        industry={'enabled':False, 'members':[], 'hypotheses':[]} if manual else __import__('ashare.industry_presentation',fromlist=['current']).current(__import__('ashare.industry',fromlist=['view']).view(store,config,at),at)
+        if stock_symbol is not None:
+            return stock_projection(store,config,at,plans,industry,
+                                    portfolio(store,config,a,at),followup_view(store,at))
         from .review_presentation import listing as review_listing
         reviews=review_listing(store,config,at,overview=overview)
         from .portfolio_strategy import view as portfolio_strategy_view
-        from .followups import view as followup_view
         from .dynamic import view as dynamic_view
         from .observation import view as observation_view
-        from .cloud_dashboard import add_strategy_times
         from .supervision import view as supervision_view
         from .withdrawals import status as withdrawal_status
         from .freshness_sync import local_view as freshness_view
@@ -95,7 +100,7 @@ def status(config, *, overview=False, page_diagnostics=True):
                                                'collection':list(TRADING_TIMES), 'rest_collection':list(REST_TIMES),
                                                'manual_us_stocks':config.get('manual_us_stocks', [])} if manual else {})},
             'fixed_watchlist':config['watchlist'],'watchlist':plans,'observation':observation_view(store,at,config),'dynamic':({'enabled':False,'items':[],'recent_news':[],'fills':[],'global':{'items':[]},'state':{},'balance':{}} if manual else dynamic_view(store,config,at,page_diagnostics=page_diagnostics)),'account':a,'reviews':reviews,'followups':followup_view(store,at),
-            'industry':({'enabled':False, 'members':[], 'hypotheses':[]} if manual else __import__('ashare.industry_presentation',fromlist=['current']).current(__import__('ashare.industry',fromlist=['view']).view(store,config,at),at)),
+            'industry':industry,
             'supervision':supervision_view(store),'withdrawals':withdrawal_status(store,config,at),
             'strategy_freshness':freshness_view(store,config,at) if page_diagnostics else None,
             'next_runs':next_runs(config,at),'portfolio':portfolio(store,config,a,at),
@@ -112,6 +117,15 @@ def status(config, *, overview=False, page_diagnostics=True):
             'market_regime':market_regime.r1(store,at),
             # A research node delivers its notices to the cloud, where Dean answers them.
             'notices':open_notices(store) if config.get('deployment_role','standalone')=='standalone' else []})
+        if config.get('deployment_role')=='research' and page_diagnostics:
+            result['next_runs']=[r for r in result['next_runs'] if r['kind']!='slot']
+        if manual and page_diagnostics:
+            from .research_progress import collect
+            try:
+                result['research_progress']=collect(store,config,at)
+            except (KeyError,ValueError,TypeError,AttributeError):
+                # A malformed legacy checkpoint must not prevent reading the dashboard.
+                result['research_progress']=None
         from .exposure import view as exposure_view, display_buy_gates
         result['exposure']=exposure_view(store,config,at)
         display_buy_gates(result,store,config,at)
@@ -172,7 +186,7 @@ def make_handler(config_path,token,port):
                         self.send(302,b'',headers={'Location':'/login?next='+urllib.parse.quote(path.path,safe='')})
                     else:self.send(401,{'code':'AUTH_REQUIRED','error':'请先登录。'})
                     return
-                admin_route=path.path.startswith('/admin/') or path.path in ('/api/feedback','/api/job','/api/snapshot','/api/search','/api/document','/api/observations','/help/recovery','/api/strategy-export')
+                admin_route=path.path.startswith('/admin/') or path.path in ('/api/feedback','/api/job','/api/notices','/api/snapshot','/api/search','/api/document','/api/observations','/help/recovery','/api/strategy-export')
                 if admin_route and user['role']!='ADMIN':self.send(403,{'code':'ADMIN_REQUIRED','error':'此页面仅管理员可用。'});return
                 if path.path=='/' or path.path in ('/admin/feedback','/admin/settings') or re.fullmatch(r'/stocks/(sh|sz)\d{6}',path.path):
                     template=(Path(__file__).parent/'web'/'index.html').read_text()
@@ -221,6 +235,17 @@ def make_handler(config_path,token,port):
                         from .privacy import guest_status
                         value=guest_status(value)
                     self.send(200,value)
+                elif path.path=='/api/notices':
+                    if not self.origin_ok():return
+                    if cfg.get('deployment_role')=='research':
+                        self.send(403,{'error':'请在云端工作台处理通知。'});return
+                    from .notices import display_page
+                    params=urllib.parse.parse_qs(path.query)
+                    store=Store(cfg['data_dir'])
+                    try:
+                        self.send(200,display_page(store,queue=params.get('queue',['approvals'])[0],
+                                                   offset=int(params.get('offset',['0'])[0])))
+                    finally:store.close()
                 elif path.path=='/api/cost-budget/result':
                     if user['role']!='ADMIN':raise auth.AuthError('成本基准记录仅管理员可查看',403)
                     from . import approvals

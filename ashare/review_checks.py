@@ -171,11 +171,48 @@ def execution(store, config, start, end, ready):
     return results + [r]
 
 
-def health(store, config, start, end, ready, portfolio_facts=None):
-    results = []
-    late = [p['key'] for p in (portfolio_facts or {}).get('positions', []) if (p.get('valuation') or {}).get('late_quote')]
-    results.append(_result('CHECK_LATE_QUOTE_IN_REVIEW', [{'position': k} for k in late], checked=len((portfolio_facts or {}).get('positions', [])),
-                           detail='复盘截止后才入库的收盘报价，不能当作截止时已知'))
+def _late_quote_check(portfolio_facts, context_48h):
+    """Count valuation boundaries per window, never assume an absent flag is timely."""
+    failures, missing, windows = [], [], {}
+    checked = 0
+    for label, facts in (('24h', portfolio_facts), ('48h', context_48h)):
+        if facts is None:
+            continue
+        positions = facts.get('positions') if isinstance(facts, dict) else None
+        if not isinstance(positions, list):
+            missing.append({'window': label, 'missing': 'positions'})
+            continue
+        windows[label] = {}
+        for side in ('opening', 'closing'):
+            stats = windows[label][side] = {'checked': 0, 'failed': 0, 'missing': 0}
+            for position in positions:
+                item = position if isinstance(position, dict) else {}
+                value = item.get(side)
+                example = {'position': item.get('key'), 'window': label, 'boundary': side}
+                if not isinstance(value, dict) or type(value.get('late_quote')) is not bool or value.get('quality') == 'MISSING':
+                    missing.append({**example, 'missing': 'quote_or_late_flag'})
+                    stats['missing'] += 1
+                    continue
+                if value.get('quality') == 'NO_POSITION':
+                    continue
+                stats['checked'] += 1
+                checked += 1
+                if value['late_quote']:
+                    failures.append({**example, 'quote_at': value.get('quote_at'),
+                                     'first_seen_at': value.get('quote_first_seen_at')})
+                    stats['failed'] += 1
+    result = _result('CHECK_LATE_QUOTE_IN_REVIEW', failures, checked=checked,
+                     detail='按各窗口的期初、期末持仓估值逐项检查。边界之后才入库的报价不计作当时已知。')
+    result.update(by_window=windows, missing=len(missing))
+    if missing:
+        if not failures:
+            result['status'] = 'INSUFFICIENT'
+        result['examples'] += missing[:5]
+    return result
+
+
+def health(store, config, start, end, ready, portfolio_facts=None, context_48h=None):
+    results = [_late_quote_check(portfolio_facts, context_48h)]
     if config.get('deployment_role') == 'research':
         from .cloud_runtime import value
         last = value(store, 'last_sync') or {}
@@ -183,20 +220,27 @@ def health(store, config, start, end, ready, portfolio_facts=None):
         results.append(_result('CHECK_SYNC_STALE', [{'last_sync': last}] if stale else [], checked=1))
         pending = store.db.execute("SELECT count(*) FROM cloud_outbox WHERE status='PENDING'").fetchone()[0]
         results.append(_result('CHECK_OUTBOX_BACKLOG', [{'pending': pending}] if pending > 3 else [], checked=1))
-    attempts = [dict(r) for r in store.db.execute("SELECT status,detail FROM data_attempts WHERE source='research_analysis' AND checked_at>=? AND checked_at<?", (start, end))]
+    from .weekly_operations import research_receipts
+    receipts = research_receipts(store, start, end)
+    attempts = receipts.pop('attempts')
     from .model_identity_audit import check as identity_check
     results.append(identity_check(store, start, end, ready))
-    failed = sum(a['status'] != 'OK' for a in attempts)
+    failed = sum(a['status'] == 'FAILED' for a in attempts)
     high = len(attempts) >= 10 and failed / len(attempts) > 0.3
-    results.append(_result('CHECK_RESEARCH_FAILURE_RATE', [{'failed': failed, 'total': len(attempts)}] if high else [], checked=len(attempts)))
+    check = _result('CHECK_RESEARCH_FAILURE_RATE', [{'failed': failed, 'total': len(attempts)}] if high else [],
+                    checked=len(attempts), detail='仅计可归属的新增研究尝试，沿用和未分类回执单列。')
+    check.update(receipts, failed=failed)
+    if not attempts and receipts['unclassified_research_receipts']:
+        check['status'] = 'INSUFFICIENT'
+    results.append(check)
     from .maintenance import disk_status
     disk = disk_status(store, config)
     results.append(_result('CHECK_DISK_SPACE', [disk] if disk['warning'] else [], checked=1))
     return results
 
 
-def run(store, config, start, end, ready, portfolio_facts=None):
-    checks = execution(store, config, start, end, ready) + health(store, config, start, end, ready, portfolio_facts)
+def run(store, config, start, end, ready, portfolio_facts=None, context_48h=None):
+    checks = execution(store, config, start, end, ready) + health(store, config, start, end, ready, portfolio_facts, context_48h)
     from .governance import record_issue
     with store.db:
         for c in checks:

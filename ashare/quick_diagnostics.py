@@ -77,7 +77,7 @@ def _groups(value):
 
 
 def _comparison(value, *, quick=False):
-    from .evaluation import SCORE_METHOD, QUICK_SCORE_METHOD, SAMPLING_METHOD
+    from .evaluation import SCORE_METHOD, QUICK_SCORE_METHOD, SAMPLING_METHOD, score_method
     value = value if isinstance(value, dict) else {}
     counts = value.get('counts') if isinstance(value.get('counts'), dict) else {}
     builds = value.get('by_build') if isinstance(value.get('by_build'), dict) else {}
@@ -101,7 +101,11 @@ def _comparison(value, *, quick=False):
               'build_times': {k: timing[k] for k in shown},
               'mixed_builds': value.get('mixed_builds') is True,
               'omitted_builds': _count(value.get('omitted_builds')) + max(0, len(ids) - MAX_BUILDS),
-              'notice': QUICK_NOTICE if quick else '原有评分方法与期限保持不变；自选股及组合通常20个交易日，全球按原登记期限。原评分同样是价格观察，不能单独确认策略盈利。'}
+              'notice': QUICK_NOTICE if quick else '主评分按原登记期限，自选股及组合通常为20个交易日。评分属于价格观察，不能单独确认策略盈利。'}
+    us_method = score_method(result['method'], 'US:')
+    if value.get('us_method') == us_method:
+        result['us_method'] = us_method
+        result['notice'] += f' 美股采用 {us_method}，按交易日锁定窗口，缺少任一收盘点时不评分。'
     if quick:
         result.update(auxiliary_only=True, approval_eligible=False)
         sources = value.get('sample_sources')
@@ -170,17 +174,18 @@ def _timing(store, method, at):
     registered = store.db.execute('''SELECT min(created_at) registered_from,
         max(created_at) registered_through FROM signal_registry
         WHERE route IN ('watchlist','portfolio','global') AND created_at<=?''', (at,)).fetchone()
-    source = ''' FROM signal_registry r JOIN signal_scores s ON s.signal_id=r.id
-        WHERE s.method=? AND s.status='SCORED' AND r.created_at<=? AND s.scored_at<=?
+    from .evaluation import METHOD_SQL, method_params
+    source = f''' FROM signal_registry r JOIN signal_scores s ON s.signal_id=r.id
+        WHERE s.method={METHOD_SQL} AND s.status='SCORED' AND r.created_at<=? AND s.scored_at<=?
         AND r.route IN ('watchlist','portfolio','global')'''
     scored = store.db.execute('''SELECT min(r.created_at) scored_judgment_from,
         max(r.created_at) scored_judgment_through, max(s.scored_at) last_scored_at,
         min(CASE WHEN json_valid(s.score_json) THEN json_extract(s.score_json,'$.entry_date') END) observation_from,
         max(CASE WHEN json_valid(s.score_json) THEN json_extract(s.score_json,'$.exit_date') END) observation_through'''
-        + source, (method, at, at)).fetchone()
+        + source, (*method_params(method), at, at)).fetchone()
     builds = store.db.execute('''SELECT coalesce(nullif(r.build_id,''),'UNKNOWN') build,
         min(r.created_at) first_judgment_at, max(r.created_at) last_judgment_at,
-        max(s.scored_at) last_scored_at''' + source + ' GROUP BY build', (method, at, at))
+        max(s.scored_at) last_scored_at''' + source + ' GROUP BY build', (*method_params(method), at, at))
     return {'coverage': {**dict(registered), **dict(scored)},
             'build_times': {row['build']: {k: row[k] for k in
                 ('first_judgment_at', 'last_judgment_at', 'last_scored_at')} for row in builds}}
@@ -222,7 +227,7 @@ def safe_run(store, config, at=None):
 def markdown(value):
     """Separate section for human reports, excluded from supervision facts."""
     value = public(value)
-    lines = ['## 5 日辅助诊断（不参与批准）', '', NOTICE, '', QUICK_NOTICE, '']
+    lines = ['## 5 日辅助诊断（不参与批准）', '', NOTICE, '', value.get('quick', {}).get('notice', QUICK_NOTICE), '']
     if value['status'] != 'READY':
         return '\n'.join(lines + ['尚未生成可用诊断。'])
     coverage = value['quick']['coverage']

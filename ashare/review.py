@@ -171,7 +171,7 @@ def run_review(store,config,end=None,use_model=True,model_fn=None,clock=now):
     json_write(folder/'facts.json',facts)
     # Deterministic checks sit outside the fingerprint: sync and disk health vary between attempts.
     from . import review_checks
-    checks=review_checks.run(store,config,a,b,ready,facts['portfolio'])
+    checks=review_checks.run(store,config,a,b,ready,facts.get('daily_portfolio',facts['portfolio']),facts.get('context_48h'))
     model_status='NOT_RUN'
     result={'summary':f"窗口内提交{len(decisions)}笔模拟委托、发生{len(fills)}笔模拟成交。无操作检查不逐次保存。",'lessons':[]}
     failure=None

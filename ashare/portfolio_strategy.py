@@ -448,7 +448,7 @@ def publication_changes(packet, fresh):
 def run(store, config, at=None, model_fn=None, clock=now, *, window_key=None):
     if not enabled(config):
         return {'status':'DISABLED'}
-    from .model import run_json
+    from .model import ModelRouteUnavailable, run_json
     at = normalize_time(at or clock()); rid = uuid.uuid4().hex
     folder = store.root/'workflow'/'portfolio-strategy'/rid
     with store.db:
@@ -568,6 +568,8 @@ def run(store, config, at=None, model_fn=None, clock=now, *, window_key=None):
         with store.db:
             store.db.execute("UPDATE portfolio_runs SET finished_at=?,status='DEFERRED',error=? WHERE id=?",(normalize_time(clock()),error,rid))
         json_write(folder/'failure.json',{'error':error})
+        if window_key and isinstance(exc, ModelRouteUnavailable):
+            raise
         return {'status':'DEFERRED','error':error,'run_id':rid}
 
 

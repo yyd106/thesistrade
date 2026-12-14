@@ -5,6 +5,7 @@ import io
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -23,7 +24,9 @@ ALLOWED_HOSTS = {"qt.gtimg.cn", "web.ifzq.gtimg.cn", "www.cninfo.com.cn", "stati
 
 def check_url(url):
     p = urllib.parse.urlsplit(url)
-    if p.scheme != "https" or p.hostname not in ALLOWED_HOSTS or p.username or p.password or p.port not in (None, 443):
+    factor = re.fullmatch(r'https://finance\.sina\.com\.cn/realstock/company/(?:sh|sz)\d{6}/qfq\.js', url)
+    if (p.scheme != "https" or (p.hostname not in ALLOWED_HOSTS and not factor)
+            or p.username or p.password or p.port not in (None, 443)):
         raise ValueError("只允许已配置的公开 HTTPS 数据源")
 
 
@@ -39,10 +42,14 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 def fetch(url, form=None, max_bytes=20_000_000):
     check_url(url)
     from .sec_source import HOSTS
-    if urllib.parse.urlsplit(url).hostname in HOSTS:
+    host = urllib.parse.urlsplit(url).hostname
+    if host in HOSTS:
         raise ValueError('SEC请求必须使用独立受控客户端')
     payload = urllib.parse.urlencode(form).encode() if form is not None else None
-    headers = {"User-Agent": "Mozilla/5.0 (personal research prototype)", "Referer": "https://www.cninfo.com.cn/"}
+    referer = {"web.ifzq.gtimg.cn": "https://gu.qq.com/", "push2his.eastmoney.com": "https://quote.eastmoney.com/",
+               "money.finance.sina.com.cn": "https://finance.sina.com.cn/", "finance.sina.com.cn": "https://finance.sina.com.cn/"}
+    headers = {"User-Agent": "Mozilla/5.0 (personal research prototype)",
+               "Referer": referer.get(host, "https://www.cninfo.com.cn/")}
     req = urllib.request.Request(url, data=payload, headers=headers)
     opener = urllib.request.build_opener(SafeRedirect())
     last = None
@@ -66,6 +73,8 @@ def fetch(url, form=None, max_bytes=20_000_000):
                         raise ValueError("响应超过容量限制")
                 return b"".join(chunks)
         except (OSError, TimeoutError) as e:
+            if host in referer and isinstance(e, urllib.error.HTTPError) and e.code == 501:
+                raise
             last = e
             if attempt == 0:
                 time.sleep(1)
@@ -221,9 +230,11 @@ def _sina_raw(symbol):
     rows = json.loads(raw)
     if not isinstance(rows, list) or not rows:
         raise ValueError('新浪日线结构变化')
-    bars = sorted([[r['day'], str(r['open']), str(r['close']), str(r['high']), str(r['low']),
+    if any(r.get('symbol', symbol) != symbol for r in rows):
+        raise ValueError('新浪日线返回的证券代码或交易所不符')
+    bars = [[r['day'], str(r['open']), str(r['close']), str(r['high']), str(r['low']),
                    str((Decimal(str(r['volume'])) / 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))]
-                  for r in rows], key=lambda b: b[0])
+                  for r in rows]
     return raw, bars[-90:]
 
 
@@ -262,6 +273,8 @@ def _bars_problem(bars, cutoff, expected):
     for b in bars:
         try:
             days.append(date.fromisoformat(b[0]))
+            if days[-1].isoformat() != b[0]:
+                return '日期格式不规范'
         except (ValueError, TypeError, IndexError):
             return '日期无法解析'
     if len(set(days)) != len(days) or days != sorted(days):
@@ -275,6 +288,12 @@ def _bars_problem(bars, cutoff, expected):
                 return '价格非正'
         except Exception:
             return '价格无法解析'
+        try:
+            volume = Decimal(str(b[5]))
+            if not volume.is_finite() or volume < 0:
+                return '成交量无效'
+        except Exception:
+            return '成交量无法解析'
     completed = [b for b in bars if b[0] < cutoff]
     if len(completed) < 60:
         return '完整交易日不足60根'
@@ -294,7 +313,28 @@ def saved_unadjusted(store, symbol):
     return (json.loads(row[0]).get('unadjusted') or {}).get('bars') if row else None
 
 
-def unadjusted_daily(store, run_id, symbol):
+def _tencent_daily(symbol, cutoff, expected, *, adjusted):
+    # Use the same request window as the peer series. Keep the original response
+    # for auditing and normalize at most 90 completed bars for the existing callers.
+    url = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,,'
+    suffix = 'qfq' if adjusted else ''
+    try:
+        vendor = fetch(url + '120,' + suffix, max_bytes=2000000)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 501:
+            raise
+        vendor = fetch(url + '90,' + suffix, max_bytes=2000000)
+    key = suffix + 'day'
+    bars = json.loads(vendor)['data'][symbol].get(key)
+    if not isinstance(bars, list):
+        raise ValueError('腾讯未明确返回' + key + '序列')
+    problem = _bars_problem(bars, cutoff, expected)
+    if problem:
+        raise ValueError('腾讯日线不合格：' + problem)
+    return tencent_wrap(symbol, key, [b for b in bars if b[0] < cutoff][-90:]), vendor
+
+
+def unadjusted_daily(store, run_id, symbol, *, cutoff=None):
     """(raw_bytes, source, tencent_error, vendor_raw): the plain series plus its origin bytes.
 
     Every candidate is validated before selection (ISO dates, ascending unique, >=60
@@ -302,17 +342,12 @@ def unadjusted_daily(store, run_id, symbol):
     With a saved reference sharing >=20 dates a mirror must reproduce it within 1 cent —
     Eastmoney first, Sina only if Eastmoney fails or is rejected. With no sufficient saved
     reference both mirrors are fetched and must reproduce each other."""
-    from .calendar import completed_bar_cutoff, last_completed_day
-    cutoff, expected = completed_bar_cutoff(now()), last_completed_day(now())
+    from .calendar import completed_bar_cutoff
+    cutoff = cutoff or completed_bar_cutoff(now())
+    expected = (date.fromisoformat(cutoff) - timedelta(days=1)).isoformat()
     try:
-        raw = fetch("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + symbol + ",day,,,90,", max_bytes=2000000)
-        bars = json.loads(raw)['data'][symbol]['day']
-        if not isinstance(bars, list):
-            raise ValueError('腾讯日线结构变化')
-        problem = _bars_problem(bars, cutoff, expected)
-        if problem:
-            raise ValueError('腾讯未复权日线不合格：' + problem)
-        return raw, 'tencent_daily', None, raw
+        raw, vendor = _tencent_daily(symbol, cutoff, expected, adjusted=False)
+        return raw, 'tencent_daily', None, vendor
     except Exception as exc:
         tencent_error = exc
     saved = saved_unadjusted(store, symbol)
@@ -332,6 +367,7 @@ def unadjusted_daily(store, run_id, symbol):
         if reason:
             store.record_attempt(name, symbol, 'REJECTED', _attempt_detail(params, bars=len(bars), reason=reason), run_id=run_id)
             continue
+        bars = [b for b in bars if b[0] < cutoff]
         overlap = max_diff = None
         if saved is not None:
             overlap, max_diff = closes_agreement(bars, saved)
@@ -364,28 +400,66 @@ def unadjusted_daily(store, run_id, symbol):
     return None, None, tencent_error, None
 
 
-def qfq_daily(store, run_id, symbol, cutoff):
-    """(raw_bytes, source): Tencent's qfq series, or Eastmoney's fqt=1 as a last resort."""
-    try:
-        raw = fetch("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + symbol + ",day,,,90,qfq", max_bytes=2000000)
-        history_summary(raw, symbol, cutoff)
-        return raw, 'tencent_daily', None
-    except Exception as exc:
-        tencent_error = exc
-    try:
-        bars = eastmoney_daily(symbol, fqt=1)
-        store.record_attempt('eastmoney_daily', symbol, 'OK', run_id=run_id)
-    except Exception as exc:
-        store.record_attempt('eastmoney_daily', symbol, 'FAILED', str(exc)[:300], run_id=run_id)
-        return None, None, tencent_error
-    return tencent_wrap(symbol, 'qfqday', bars), 'eastmoney_daily', tencent_error
+def _check_pair(adjusted, plain):
+    # A shared omission must not shift the 60-session calculation to older dates.
+    from .calendar import previous_trading_day, trading_day
+    dates = [b[0] for b in adjusted[-60:]]
+    if dates != [b[0] for b in plain[-60:]]:
+        raise ValueError('前复权与未复权交易日期不一致')
+    if not trading_day(dates[-1]) or any(previous_trading_day(b) != a for a, b in zip(dates, dates[1:])):
+        raise ValueError('最近60个完整交易日存在缺口，需核对交易日历和停牌情况')
+    if abs(cents(adjusted[-1][2]) - cents(plain[-1][2])) > 1:
+        raise ValueError('前复权与未复权最新完整日收盘价不一致，需核对公司行为')
+
+
+def qfq_daily(store, run_id, symbol, cutoff, *, plain=None):
+    """Return a confirmed forward-adjusted snapshot, source and primary error."""
+    from .daily_evidence import keep, sina_series
+    expected = (date.fromisoformat(cutoff) - timedelta(days=1)).isoformat()
+    tencent_error = None
+    for source in ('tencent_daily', 'eastmoney_daily', 'sina_daily'):
+        audit = {}
+        try:
+            if source == 'tencent_daily':
+                raw, vendor = _tencent_daily(symbol, cutoff, expected, adjusted=True)
+            elif source == 'eastmoney_daily':
+                vendor, bars = _eastmoney_raw(symbol, 1)
+                problem = _bars_problem(bars, cutoff, expected)
+                if problem:
+                    raise ValueError('东方财富前复权日线不合格：' + problem)
+                raw = tencent_wrap(symbol, 'qfqday', [b for b in bars if b[0] < cutoff])
+            else:
+                raw, vendor, audit = sina_series(store, symbol, cutoff, plain=plain)
+            history_summary(raw, symbol, cutoff)
+            if plain:
+                _check_pair(json.loads(raw)['data'][symbol]['qfqday'], json.loads(plain[0])['data'][symbol]['day'])
+        except Exception as exc:
+            if source == 'tencent_daily':
+                tencent_error = exc
+            else:
+                store.record_attempt(source, symbol, 'FAILED', str(exc)[:300], resource_key='QFQ_SNAPSHOT', run_id=run_id)
+            continue
+        keep(store, run_id, symbol, 'QFQ_SNAPSHOT', source, cutoff, raw, vendor, **audit)
+        if source != 'tencent_daily':
+            store.record_attempt(source, symbol, 'OK', resource_key='QFQ_SNAPSHOT', run_id=run_id)
+        return raw, source, tencent_error
+    return None, None, tencent_error
 
 
 def collect_history(store, run_id, symbol,config=None):
-    from .calendar import completed_bar_cutoff
-    cutoff=completed_bar_cutoff(now())
-    raw, qfq_source, qfq_error = qfq_daily(store, run_id, symbol, cutoff)
-    plain_raw, daily_source, daily_error, vendor_raw = unadjusted_daily(store, run_id, symbol)
+    from .calendar import completed_bar_cutoff, last_completed_day
+    from .daily_evidence import keep
+    stamp = now()
+    if not last_completed_day(stamp):
+        raise ValueError('无法确认最后完整交易日')
+    cutoff = completed_bar_cutoff(stamp)
+    plain_raw, daily_source, daily_error, vendor_raw = unadjusted_daily(store, run_id, symbol, cutoff=cutoff)
+    plain = None
+    if plain_raw is not None:
+        plain_path, vendor_path = keep(store, run_id, symbol, 'UNADJUSTED', daily_source, cutoff,
+                                       plain_raw, vendor_raw)
+        plain = (plain_raw, daily_source, vendor_raw)
+    raw, qfq_source, qfq_error = qfq_daily(store, run_id, symbol, cutoff, plain=plain)
     # One monitoring row per stock per round, whichever sources served the bars: ChatGPT's
     # Tencent failure statistics count a single tencent_daily attempt per collect_history call.
     if qfq_error is None and daily_error is None:
@@ -401,7 +475,6 @@ def collect_history(store, run_id, symbol,config=None):
     path = store.raw(raw, ".json")
     summary = history_summary(raw, symbol, cutoff)
     # Executable price plans use a separate unadjusted sequence; never mix qfq prices into orders.
-    plain_path = store.raw(plain_raw, '.json')
     bars = json.loads(plain_raw)['data'][symbol]['day']
     completed = sorted([b for b in bars if b[0] < cutoff], key=lambda b:b[0])
     if len(completed) < 60 or len({b[0] for b in completed}) != len(completed):
@@ -411,7 +484,6 @@ def collect_history(store, run_id, symbol,config=None):
         raise ValueError('未复权价格无效')
     # The vendor's original response bytes are stored apart from the normalized series;
     # series_hash/vendor_hash link the two for audit.
-    vendor_path = plain_path if vendor_raw == plain_raw else store.raw(vendor_raw, '.json')
     summary['unadjusted'] = {'last_complete_date': completed[-1][0], 'close_cents': prices[-1],
         'ma20_cents': sum(prices[-20:]) // 20, 'ma60_cents': sum(prices[-60:]) // 60,
         'raw_path': plain_path, 'bars': completed, 'basis': 'UNADJUSTED',
@@ -521,7 +593,8 @@ def collect_announcements(store, run_id, item, config, catalog):
             if latest and latest['raw_path'] == path:
                 store.record_attempt('cninfo_pdf',symbol,'OK',resource_key=url,title=a['announcementTitle'],run_id=run_id)
                 continue
-            pages = pdf_pages(raw, allow_ocr=True)
+            from .pdf_ocr import extract_announcement
+            pages = extract_announcement(store, raw, pdf_pages)
             published = datetime.fromtimestamp(a["announcementTime"] / 1000, timezone.utc).isoformat()
             title = html.unescape(re.sub(r"<[^>]*>", "", a["announcementTitle"]))
             with store.db:
@@ -554,10 +627,13 @@ def historical_announcements(store, symbol):
     stamp = now()
     rows = store.db.execute("""
         SELECT d.id,d.symbol,d.title,d.url,d.kind,d.published_at
-        FROM plans p JOIN json_each(p.payload_json,'$.blockers') b
+        FROM plans p JOIN json_each(p.payload_json,
+            CASE WHEN json_extract(p.payload_json,'$.kind')='RESEARCH_ONLY'
+                 THEN '$.research_gaps' ELSE '$.blockers' END) b
         JOIN documents d ON d.id=substr(b.value,length('UNREAD_DOCUMENT:')+1)
         JOIN document_meta m ON m.doc_id=d.id
-        WHERE p.symbol=? AND p.status='ACTIVE' AND p.activated_at<=?
+        WHERE p.id=(SELECT id FROM plans WHERE symbol=? AND status='ACTIVE' AND activated_at<=?
+                    ORDER BY activated_at DESC,rowid DESC LIMIT 1)
           AND substr(b.value,1,length('UNREAD_DOCUMENT:'))='UNREAD_DOCUMENT:'
           AND d.symbol=p.symbol AND d.kind='announcement_metadata' AND d.source='cninfo'
           AND d.cloud_allowed=1 AND d.available_at<=? AND m.ready_at<=?

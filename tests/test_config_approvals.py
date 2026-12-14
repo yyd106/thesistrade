@@ -106,6 +106,73 @@ class ConfigApprovalTests(unittest.TestCase):
             self.apply(approval_id, changes)
         self.assertEqual(len(self.rows()), 1)
 
+    def manual_changes(self):
+        # Older production files omit these optional keys altogether.
+        raw = json.loads(self.path.read_bytes())
+        for key in ('manual_stock_scope', 'manual_us_stocks', 'global_macro_context_enabled'):
+            raw.pop(key, None)
+        self.path.write_bytes(json.dumps(raw, ensure_ascii=True, indent=4).encode() + b'\n')
+        changes = {'manual_stock_scope': True,
+                   'manual_us_stocks': [{'symbol': 'US:NVDA', 'name': '英伟达'}],
+                   'collection_times': ['08:00','12:00','20:00'], 'dynamic_enabled': False,
+                   'industry_enabled': False, 'global_macro_context_enabled': False}
+        return raw, changes
+
+    def interrupted_manual_change(self):
+        raw, changes = self.manual_changes()
+        approval_id = self.authorize(self.request(changes))
+        with patch.object(config_journal, '_publish', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.apply(approval_id, changes)
+        return raw, changes, approval_id
+
+    def set_legacy_target(self, target_hash):
+        store = Store(self.data)
+        try:
+            row = store.db.execute('SELECT id,payload_json FROM config_apply_journal').fetchone()
+            payload = json.loads(row['payload_json'])
+            payload.pop('encoding')
+            payload['after_sha'] = target_hash
+            with store.db:
+                store.db.execute('UPDATE config_apply_journal SET payload_json=? WHERE id=?',
+                                 (json.dumps(payload,ensure_ascii=False), row['id']))
+            return row['id']
+        finally:
+            store.close()
+
+    def test_new_fields_use_journal_order_and_preserve_nested_and_unedited_values(self):
+        raw, changes, approval_id = self.interrupted_manual_change()
+        expected = config_journal.encoded({**raw, **dict(sorted(changes.items()))})
+        self.assertNotEqual(expected, config_journal.encoded({**raw, **changes}))
+        [result] = config_ops.recover(self.path)
+        self.assertEqual(result['approval_id'], approval_id)
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertEqual(list(json.loads(expected)['manual_us_stocks'][0]), ['symbol','name'])
+        self.assertEqual(config_ops.recover(self.path), [])
+        self.assertEqual(len(self.rows()), len(changes))
+
+    def test_legacy_unsorted_additions_recover_exact_bytes_and_consume_once(self):
+        raw, changes, approval_id = self.interrupted_manual_change()
+        expected = config_journal.encoded({**raw, **changes})
+        operation_id = self.set_legacy_target(config_journal.sha(expected))
+        [result] = config_ops.recover(self.path)
+        self.assertEqual(result['operation_id'], operation_id)
+        self.assertEqual(result['approval_id'], approval_id)
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertTrue(all(row['operation_id']==operation_id for row in self.rows()))
+        self.assertEqual(len(self.rows()), len(changes))
+        self.assertEqual(config_ops.recover(self.path), [])
+
+    def test_legacy_target_may_not_change_values_to_match_digest(self):
+        raw, changes, _ = self.interrupted_manual_change()
+        before = self.path.read_bytes()
+        tampered = {**raw, **changes, 'manual_us_stocks':[{'symbol':'US:TSLA','name':'特斯拉'}]}
+        self.set_legacy_target(config_journal.sha(config_journal.encoded(tampered)))
+        with self.assertRaisesRegex(ValueError,'与已授权操作不一致'):
+            config_ops.recover(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.rows(), [])
+
     def test_interrupted_watchlist_change_recovers_exact_approved_bytes(self):
         raw = json.loads(self.path.read_text())
         changes = {'watchlist': raw['watchlist'] + [{'symbol': 'sz301563', 'name': '云汉芯城'}]}

@@ -489,6 +489,13 @@ class GlobalSessionReduceTests(ReduceToCapTests):
             put(self.store, 'initialized', True)
             put(self.store, 'execution_enabled', True)
 
+    def a_close(self):
+        seen = _utc(self.DAY + 'T15:05:00+08:00')
+        observed = _utc(self.DAY + 'T15:00:00+08:00')
+        with self.store.db:
+            self.store.db.execute('INSERT INTO quotes VALUES(?,?,?,?,?,?,?,?,?)',
+                ('q-close', 'sz000001', '合', 1000, 1000, observed, seen, 'SYN', ''))
+
     def ghold(self, sym, qty, cost_cents, price_micros, fx_micros, quote_at, session):
         self.store.db.execute('PRAGMA foreign_keys=OFF')
         self.store.db.execute('INSERT INTO global_fills VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -513,6 +520,9 @@ class GlobalSessionReduceTests(ReduceToCapTests):
         self.hold('sz000001', 2000, price=1000)  # A-share: market closed at 22:00
         self.ghold('US:AAPL', 1000, 5000000, 100000000, 7000000, at,
                    {'start': int(ts) - 1800, 'end': int(ts) + 1800})
+        # A 10:00 price cannot size a cross-market reduction at 22:00.
+        self.assertEqual(exposure.reduce_to_cap(self.store, self.cfg, at)['blocked'], 'VALUATION_INCOMPLETE')
+        self.a_close()
         self.assertTrue(exposure.needs_reduction(self.store, self.cfg, at))
         r = exposure.reduce_to_cap(self.store, self.cfg, at)
         self.assertTrue(r['triggered'])

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from .storage import now, normalize_time, digest, json_write
 from .calendar import local
 from .judgments import encode, backfill
-from .evaluation import SCORE_METHOD, SAMPLING_METHOD, sample_horizon, daily_samples, non_overlapping, time_clusters, describe
+from .evaluation import SCORE_METHOD, SAMPLING_METHOD, score_method, sample_horizon, daily_samples, non_overlapping, time_clusters, describe
 
 METHOD = 'selfcheck-v2'
 # A diagnostic method upgrade must not recreate a rejected or existing candidate.
@@ -39,7 +39,7 @@ def outcomes(store, at):
                     'excess_bps': raw.get('excess_return_bps'), 'cost_bps': raw.get('cost_bps'),
                     'method': 'dynamic-reaction-v1', 'status': raw.get('status')}
         else:
-            s = store.db.execute('SELECT * FROM signal_scores WHERE signal_id=? AND method=? AND scored_at<=?', (c['id'], SCORE_METHOD, at)).fetchone()
+            s = store.db.execute('SELECT * FROM signal_scores WHERE signal_id=? AND method=? AND scored_at<=?', (c['id'], score_method(SCORE_METHOD, c['symbol']), at)).fetchone()
             if s:
                 status, score = s['status'], json.loads(s['score_json'])
         rows.append({**c, 'contract': p, 'judgment': p['judgment'], 'status': status, 'score': score})

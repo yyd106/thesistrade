@@ -62,6 +62,7 @@ def features(series):
 def collect_comparisons(store,run_id,config):
     from .calendar import completed_bar_cutoff
     cutoff=completed_bar_cutoff(now())
+    expected = (date.fromisoformat(cutoff) - timedelta(days=1)).isoformat()
     requested={BENCHMARK['symbol']:BENCHMARK['name']}
     from .universe import company_targets
     for item in company_targets(store,config):requested.update(dict(peers(config,item['symbol'])))
@@ -71,6 +72,10 @@ def collect_comparisons(store,run_id,config):
             path=store.raw(raw,'.json');series=parse(raw,symbol,cutoff,symbol==BENCHMARK['symbol'])
             series.update(name=name,raw_path=path)
             with store.db:store.db.execute('INSERT OR REPLACE INTO comparison_series VALUES(?,?,?,?)',(run_id,symbol,now(),json.dumps(series,ensure_ascii=False)))
+            # Keep even a stale or raw-only reply for audit. It supersedes the previous
+            # revision but cannot certify same-session adjusted comparison coverage.
+            if series['basis'] == 'UNADJUSTED' or series['bars'][-1]['date'] != expected:
+                raise ValueError('对照日线缺少明确的复权口径或未覆盖最近完整交易日')
             store.record_attempt('comparison_series','MARKET','OK',resource_key=symbol,title=name,run_id=run_id)
         except Exception as exc:
             store.record_attempt('comparison_series','MARKET','FAILED',str(exc),resource_key=symbol,title=name,run_id=run_id)
@@ -95,20 +100,40 @@ def comparison(own,other,period,expected_day=None):
     return {'起始日':dates[0],'截止日':dates[-1],'收益（%）':round(result,2),'个股超额（百分点）':round(own_ret-result,2)}
 
 
-def mirror_series(store, run_id, code, day, name):
+def mirror_series(store, run_id, code, day, name, source='eastmoney_daily'):
     index = code == BENCHMARK['symbol']
     basis = 'index' if index else 'qfq'
-    resource = 'eastmoney:' + code
+    resource = ('sina:' if source == 'sina_daily' else 'eastmoney:') + code
     key = f'{resource}:{basis}:{day}'
     cached = store.db.execute('SELECT payload_json FROM comparison_series WHERE run_id=? AND symbol=?',
                               (run_id, key)).fetchone()
     if cached:
         payload = json.loads(cached[0])
-        return None if 'error' in payload else payload
+        if 'error' in payload:
+            return None
+        from .daily_evidence import action_since
+        if not index and action_since(store, code, payload['ready_at'], now()):
+            return None
+        if source == 'sina_daily':
+            from .daily_evidence import _reference
+            try:
+                _, current = _reference(store, code, index)
+            except (ValueError, KeyError, OSError):
+                return None
+            if payload.get('reference') != current:
+                return None
+        return payload
     try:
-        raw, bars = sources._eastmoney_raw(code, 0 if index else 1)
-        normalized = sources.tencent_wrap(code, 'day' if index else 'qfqday', bars)
-        payload = parse(normalized, code, day, index)
+        audit = {}
+        if source == 'sina_daily':
+            from .daily_evidence import sina_series
+            normalized, raw, audit = sina_series(store, code, day, index=index)
+            audit['vendor_path'] = store.raw(raw, '.json')
+            raw = normalized
+        else:
+            raw, bars = sources._eastmoney_raw(code, 0 if index else 1)
+            normalized = sources.tencent_wrap(code, 'day' if index else 'qfqday', bars)
+        payload = {**parse(normalized, code, day, index), **audit}
         expected = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
         if payload['bars'][-1]['date'] != expected:
             raise ValueError('日线未覆盖指定交易日 ' + expected)
@@ -118,13 +143,13 @@ def mirror_series(store, run_id, code, day, name):
     else:
         payload['raw_path'] = store.raw(raw, '.json')
     stamp = now()
-    payload.update(symbol=code, source='eastmoney_daily', cutoff=day, ready_at=stamp)
+    payload.update(symbol=code, source=source, cutoff=day, ready_at=stamp)
     error = payload.get('error')
     with store.db:
         store.db.execute('INSERT OR REPLACE INTO comparison_series VALUES(?,?,?,?)',
                          (run_id, key, stamp, json.dumps(payload, ensure_ascii=False)))
         store.record_attempt('comparison_series', 'MARKET', 'FAILED' if error else 'OK',
-                             '东方财富同源对照：' + error if error else '',
+                             ('新浪同源对照：' if source == 'sina_daily' else '东方财富同源对照：') + error if error else '',
                              resource_key=resource, title=name, run_id=run_id, at=stamp)
     return None if error else payload
 
@@ -141,9 +166,28 @@ def collect_context(store,config,run_id,symbol,raw,day,own_source):
         if all(row['20日'] and row['60日'] for row in result.get('市场与行业对照',[])):
             return result
     mirror={}
-    for code,name in [(symbol,symbol),(BENCHMARK['symbol'],BENCHMARK['name']),*peers(config,symbol)]:
-        series = mirror_series(store, run_id, code, day, name)
+    source = 'sina_daily' if own_source == 'sina_daily' else 'eastmoney_daily'
+    targets = [(BENCHMARK['symbol'], BENCHMARK['name']), *peers(config,symbol)]
+    if own_source == source:
+        # Reuse only this exact, already verified revision for the target.
+        try:
+            own = parse(raw, symbol, day)
+        except (ValueError,KeyError,TypeError,IndexError):
+            return result
+        if own['basis'] != 'QFQ_SNAPSHOT' or own['bars'][-1]['date'] != expected:
+            return result
+        mirror[symbol] = {**own, 'source': source, 'raw_path': store.raw(raw, '.json')}
+    else:
+        targets.insert(0, (symbol,symbol))
+    for code,name in targets:
+        series = mirror_series(store, run_id, code, day, name, source)
         if series is not None:
+            if code == symbol:
+                # A different target revision cannot certify returns for the selected one.
+                primary = json.loads(raw)['data'][symbol].get('qfqday')
+                other = [[b['date'], None, b['close']] for b in series['bars']]
+                if primary and not sources.closes_match([b for b in primary if b[0] < day], other):
+                    return result
             mirror[code] = series
         elif code == symbol:
             return result
@@ -174,6 +218,10 @@ def assemble(store,config,run_id,symbol,raw,day,at=None,*,own_source='tencent_da
             row=json.loads(stored['payload_json']) if stored else None
             ready=stored['ready_at'] if stored else None
             source_run=stored['run_id'] if stored else None
+            if row and source_run != run_id and code != BENCHMARK['symbol']:
+                from .daily_evidence import action_since
+                if action_since(store, code, ready, stamp):
+                    row = None
         if row and row.get('symbol')!=code:row=None
         returns={str(n):comparison(own,row,n,expected_day) if row else None for n in (20,60)}
         if not all(returns.values()):gaps.append(name+'缺少同区间、可比口径行情')

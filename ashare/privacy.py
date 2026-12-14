@@ -123,7 +123,7 @@ def guest_status(value):
                          'fills': [_pick(row, FILL) for row in dynamic.get('fills', [])]}
     result.update(research_access=False, portfolio_strategy=None, followups=None, reviews=[], supervision=None,
                   strategy_freshness=None, jobs=[], active_jobs=[], source_checks=[], background_failures=[],
-                  notices=[], documents=0, snapshots=0)
+                  notices=[], documents=None, snapshots=None)
     return result
 
 
